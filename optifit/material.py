@@ -31,6 +31,9 @@ def load_material(content):
         layer = Layer(data["name"], data["models"], data["parameters"], data.get("table"))
         if not isinstance(layer.name, str) or not isinstance(layer.models, list) or not isinstance(layer.parameters, dict):
             raise ValueError("材料字段格式无效。")
+        for name, spec in defaults(layer.models, 100).items():
+            if name in {"roughness_nm", "thickness_sigma_nm"}:
+                layer.parameters.setdefault(name, spec)
         validate_layers([layer], material_only=True)
         return layer
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, OverflowError) as exc:

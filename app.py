@@ -14,7 +14,7 @@ from optifit.material import load_material, load_table, material_json
 
 st.set_page_config(page_title="OptiFit Studio", layout="wide")
 st.title("OptiFit Studio")
-st.caption("pyElli · 多层薄膜 · 正入射透射及双向反射光谱反演")
+st.caption("pyElli · 多层薄膜 · 透射及双向反射光谱反演")
 
 with st.sidebar:
     st.header("结构")
@@ -62,8 +62,9 @@ for index in range(layer_count + 1):
                     raise ValueError(f"该层最多支持 {limit} 个振子；Drude-Lorentz、Poles、Tanguy 计为 2。")
                 # Thickness is sample-specific; retain the current layer's thickness settings.
                 prior = st.session_state.layer_values.get(index, {}).get("parameters", {})
-                if "thickness" in prior:
-                    imported.parameters["thickness"] = prior["thickness"].copy()
+                for param in ("thickness", "roughness_nm", "thickness_sigma_nm"):
+                    if param in prior:
+                        imported.parameters[param] = prior[param].copy()
                 st.session_state.pending_layers = {index: imported}
                 st.session_state.pop("fit_result", None)
                 st.rerun()
@@ -126,10 +127,19 @@ for col, channel, label in zip(columns, ["T", "Rf", "Rb"], ["透射 T", "正向�
     with col:
         uploaded[channel] = st.file_uploader(label, type=["csv", "txt", "dat"], key=f"upload_{channel}")
 st.caption("两列：波长、强度；支持逗号、分号或空白分隔，可带一行文本表头。三条光谱的波长网格可以不同。")
+st.caption("角度从各自入射空气侧测量。斜入射仅支持透明基底；粗糙层及厚度分布在薄膜参数表中设置，默认关闭。")
 
 spectra = {}
+settings = {}
 file_errors = []
 for channel, file in uploaded.items():
+    with columns[["T", "Rf", "Rb"].index(channel)]:
+        angle = st.number_input(f"{channel} 入射角 (度)", min_value=0.0, max_value=89.9,
+                                value=0.0, key=f"angle_{channel}")
+        polarization = st.selectbox(f"{channel} 偏振", ["unpolarized", "s", "p"],
+                                    format_func=lambda p: {"unpolarized": "非偏振", "s": "s 偏振", "p": "p 偏振"}[p],
+                                    key=f"polarization_{channel}")
+        settings[channel] = {"angle": angle, "polarization": polarization}
     if file is not None:
         try:
             spectra[channel] = read_spectrum(file.getvalue(), wavelength_unit, signal_unit)
@@ -151,6 +161,7 @@ def input_signature(input_layers, input_spectra):
     return hashlib.sha256(json.dumps({
         "layers": [vars(layer) for layer in input_layers],
         "spectra": {channel: [x.tolist(), y.tolist()] for channel, (x, y) in input_spectra.items()},
+        "settings": settings,
     }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -177,7 +188,7 @@ if layer_count:
                 raise ValueError("表格材料不能接收 n² 背景；请先选择振子模型。")
             with st.spinner("扫描并拟合中……"):
                 best, records = scan_thickness(layers, spectra, scan_layer, scan_min, scan_max,
-                                               scan_count, scan_n, *scan_n_range)
+                                               scan_count, scan_n, *scan_n_range, settings=settings)
             updated = apply_scan_result(layers[scan_layer], best)
             stage_one = deepcopy(layers)
             stage_one[scan_layer].models = ["Cauchy"]
@@ -187,7 +198,7 @@ if layer_count:
             stage_one[scan_layer].parameters["Cauchy.n0"]["value"] = best["n"]
             stage_params, stage_mapping = make_parameters(stage_one)
             stage_curves = {
-                channel: (x, y, simulate(stage_one, stage_params, stage_mapping, x)[channel])
+                channel: (x, y, simulate(stage_one, stage_params, stage_mapping, x, **settings[channel])[channel])
                 for channel, (x, y) in spectra.items()
             }
             st.session_state.scan_result = {"best": best, "records": records, "layer": updated.name,
@@ -219,7 +230,7 @@ if st.button("开始联合拟合", type="primary"):
                 for name in layer.parameters:
                     layer.parameters[name]["value"] = previous["values"][mapping[(i, name)]]
         with st.spinner("正在拟合，请稍候……"):
-            result, mapping = fit(fit_layers, spectra)
+            result, mapping = fit(fit_layers, spectra, settings=settings)
         for i, layer in enumerate(fit_layers):
             for name in layer.parameters:
                 layer.parameters[name]["value"] = result.params[mapping[(i, name)]].value
@@ -261,7 +272,14 @@ else:
     wavelengths = np.linspace(lower, upper, 301)
 
 try:
-    calculated = simulate(layers, params, mapping, wavelengths)
+    calculated = {}
+    cache = {}
+    for channel in ("T", "Rf", "Rb"):
+        setting = settings[channel]
+        key = (setting["angle"], setting["polarization"])
+        if key not in cache:
+            cache[key] = simulate(layers, params, mapping, wavelengths, **setting)
+        calculated[channel] = cache[key][channel]
     plot = go.Figure()
     colors = {"T": "#2a9d8f", "Rf": "#e76f51", "Rb": "#457b9d"}
     for channel in ["T", "Rf", "Rb"]:
@@ -296,7 +314,8 @@ try:
         for name, spec in layer.parameters.items():
             key = mapping[(i, name)]
             rows.append({"层": layer.name, "参数": name, "值": params[key].value,
-                         "单位": ("mm" if i == 0 else "nm") if name == "thickness" else "",
+                         "单位": ("mm" if i == 0 else "nm") if name == "thickness"
+                                 else "nm" if name in {"roughness_nm", "thickness_sigma_nm"} else "",
                          "拟合": spec["vary"], "标准误差": saved["stderr"][key] if saved else None})
     st.subheader("参数与厚度")
     parameters_table = pd.DataFrame(rows)
@@ -306,7 +325,39 @@ try:
     output = pd.DataFrame({"wavelength_nm": wavelengths, **calculated})
     for channel, (x, y) in spectra.items():
         output[f"{channel}_measured"] = pd.Series(y, index=x).reindex(wavelengths).to_numpy()
+    for channel, setting in settings.items():
+        output[f"{channel}_angle_deg"] = setting["angle"]
+        output[f"{channel}_polarization"] = setting["polarization"]
     st.download_button("下载拟合光谱 CSV", output.to_csv(index=False).encode(),
                        file_name="spectra.csv", mime="text/csv")
+    st.subheader("影响因素对比")
+    st.caption("固定其他参数，分别关闭所有粗糙层、关闭厚度分布或将角度设为 0°，比较所导入光谱的模型变化和测量 RMSE；这不是重新拟合或不确定度估计。")
+    if st.button("计算影响因素对比"):
+        if not spectra:
+            st.error("请先导入测量光谱。")
+        else:
+            comparisons = []
+            with st.spinner("计算影响因素对比……"):
+                for channel, (x, y) in spectra.items():
+                    base = simulate(layers, params, mapping, x, **settings[channel])[channel]
+                    base_rmse = np.sqrt(np.mean((base - y)**2))
+                    for label, parameter in (("无粗糙层", "roughness_nm"),
+                                             ("无厚度分布", "thickness_sigma_nm"),
+                                             ("正入射", None)):
+                        alternate = params.copy()
+                        for i in range(1, len(layers)):
+                            if parameter:
+                                par = alternate[mapping[(i, parameter)]]
+                                par.min = 0
+                                par.value = 0
+                        setting = dict(settings[channel])
+                        if parameter is None:
+                            setting["angle"] = 0.0
+                        curve = simulate(layers, alternate, mapping, x, **setting)[channel]
+                        comparisons.append({"光谱": channel, "对照": label,
+                                            "模型变化 RMS": np.sqrt(np.mean((curve - base)**2)),
+                                            "当前 RMSE": base_rmse,
+                                            "对照 RMSE": np.sqrt(np.mean((curve - y)**2))})
+            st.dataframe(pd.DataFrame(comparisons), use_container_width=True)
 except (ValueError, FloatingPointError, OverflowError) as exc:
     st.error(f"计算失败: {exc}")

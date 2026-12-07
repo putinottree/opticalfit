@@ -1,4 +1,4 @@
-"""Normal-incidence optical model and bounded spectral inversion."""
+"""Optical model and bounded spectral inversion."""
 
 from copy import deepcopy
 from dataclasses import dataclass
@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import elli
 import lmfit
 import numpy as np
+from scipy.special import ndtr, ndtri
 
 
 # value, lower bound, upper bound, vary by default
@@ -91,6 +92,8 @@ def defaults(models, thickness, substrate=False):
     data = {
         "thickness": dict(value=thickness, min=0.000001, max=100.0 if substrate else 100000.0, vary=not substrate),
         "eps_inf": dict(value=1.0, min=0.01, max=100.0, vary=False),
+        "roughness_nm": dict(value=0.0, min=0.0, max=1000.0, vary=False),
+        "thickness_sigma_nm": dict(value=0.0, min=0.0, max=1000.0, vary=False),
     }
     for model, instance in model_instances(models):
         for name, (value, lower, upper, vary) in SPECS[model].items():
@@ -104,7 +107,7 @@ def carry_parameters(prior, models, thickness, substrate=False):
     if not prior:
         return data
     old_parameters = prior.get("parameters", {})
-    for name in ("thickness", "eps_inf"):
+    for name in ("thickness", "eps_inf", "roughness_nm", "thickness_sigma_nm"):
         if name in old_parameters:
             data[name] = old_parameters[name].copy()
     old_instances = list(model_instances(prior.get("models", [])))
@@ -159,12 +162,21 @@ def validate_layers(layers, material_only=False):
                 raise ValueError(f"{layer.name}: 厚度下限必须大于 0。")
             if name == "eps_inf" and vals[1] <= 0:
                 raise ValueError(f"{layer.name}: eps_inf 下限必须大于 0。")
+            if name in {"roughness_nm", "thickness_sigma_nm"} and vals[1] < 0:
+                raise ValueError(f"{layer.name} / {name}: 下限不能为负。")
+            if not material_only and i == 0 and name in {"roughness_nm", "thickness_sigma_nm"} and (vals[0] != 0 or p["vary"]):
+                raise ValueError(f"{layer.name}: 基底不支持 {name}，请固定为 0。")
             # The physical domain is enforced for the entire optimizer search, not just its start.
             if "." in name:
                 instance, param = name.split(".", 1)
                 required = SPECS[instances[instance]][param]
                 if vals[1] < required[1] or vals[2] > required[2]:
                     raise ValueError(f"{layer.name} / {name}: 范围必须位于 [{required[1]}, {required[2]}]。")
+    if not material_only:
+        varying = [layer for layer in layers[1:] if layer.parameters["thickness_sigma_nm"]["vary"]
+                   or layer.parameters["thickness_sigma_nm"]["value"] > 0]
+        if len(varying) > 1:
+            raise ValueError("一次仅支持一层薄膜的非均匀厚度。")
 
 
 def make_parameters(layers):
@@ -260,47 +272,94 @@ def optical_constants(layer_index, layers, params, mapping, wavelength):
     return index, epsilon
 
 
-def simulate(layers, params, mapping, wavelength):
-    """Coherent films on a thick incoherent substrate, surrounded by air."""
+def simulate(layers, params, mapping, wavelength, angle=0.0, polarization="unpolarized"):
+    """Average incoherent substrate spectra over an optional thickness distribution."""
     wavelength = np.asarray(wavelength, dtype=float)
     if wavelength.ndim != 1 or not len(wavelength) or np.any(~np.isfinite(wavelength)) or np.any(wavelength <= 0):
         raise ValueError("波长必须是正的有限数值。")
+    if not np.isfinite(angle) or not 0 <= angle < 90:
+        raise ValueError("入射角必须在 [0, 90) 度。")
+    if polarization not in ("unpolarized", "s", "p"):
+        raise ValueError("偏振状态必须是 unpolarized、s 或 p。")
     indices = [optical_constants(i, layers, params, mapping, wavelength)[0] for i in range(len(layers))]
+    if angle and np.any(np.abs(indices[0].imag) > 1e-10):
+        raise ValueError("斜入射暂不支持吸收基底；请使用透明基底或正入射。")
+    if angle and np.any(indices[0].real <= np.sin(np.deg2rad(angle))):
+        raise ValueError("斜入射要求基底中存在传播波，请检查基底折射率与入射角。")
     materials = [_dispersion(layer.models, _values(i, layer, params, mapping), layer.table).get_mat()
                  for i, layer in enumerate(layers)]
     air = elli.Cauchy(n0=1).get_mat()
     substrate = materials[0]
-    film_layers = [elli.Layer(materials[i], _values(i, layer, params, mapping)["thickness"])
-                   for i, layer in enumerate(layers[1:], 1)]
-    front = elli.Structure(air, film_layers, substrate).evaluate(wavelength, 0, solver=elli.Solver2x2)
-    reverse = elli.Structure(substrate, list(reversed(film_layers)), air).evaluate(wavelength, 0, solver=elli.Solver2x2)
-    back = elli.Structure(air, [], substrate).evaluate(wavelength, 0, solver=elli.Solver2x2)
-    back_reverse = elli.Structure(substrate, [], air).evaluate(wavelength, 0, solver=elli.Solver2x2)
+    values = [_values(i, layer, params, mapping) for i, layer in enumerate(layers)]
+    distributed = [i for i in range(1, len(layers)) if values[i]["thickness_sigma_nm"] > 0]
+    if len(distributed) > 1:
+        raise ValueError("一次仅支持一层薄膜的非均匀厚度。")
+    internal_angle = np.rad2deg(np.arcsin(np.sin(np.deg2rad(angle)) / indices[0].real)) if angle else 0
+    back = elli.Structure(air, [], substrate).evaluate(wavelength, angle, solver=elli.Solver2x2)
+    back_reverse = elli.Structure(substrate, [], air).evaluate(wavelength, internal_angle, solver=elli.Solver2x2)
     d_nm = _values(0, layers[0], params, mapping)["thickness"] * 1e6
     attenuation = np.exp(-4 * np.pi * indices[0].imag * d_nm / wavelength)
-    denominator = 1 - reverse.R * back_reverse.R * attenuation**2
-    with np.errstate(all="ignore"):
-        spectra = {
-            "T": front.T * attenuation * back_reverse.T / denominator,
-            "Rf": front.R + front.T * reverse.T * back_reverse.R * attenuation**2 / denominator,
-            "Rb": back.R + back.T * back_reverse.T * reverse.R * attenuation**2 / denominator,
-        }
-    if not all(np.all(np.isfinite(x)) for x in spectra.values()):
-        raise ValueError("光谱计算产生非有限值；请检查模型和参数。")
-    return spectra
+
+    def at_thickness(replacement=None):
+        film_layers = []
+        for i in range(1, len(layers)):
+            roughness = values[i]["roughness_nm"]
+            if roughness > 0:
+                film_layers.append(elli.Layer(elli.BruggemanEMA(materials[i], air, 0.5), roughness))
+            d = replacement if distributed and distributed[0] == i else values[i]["thickness"]
+            film_layers.append(elli.Layer(materials[i], d))
+        front = elli.Structure(air, film_layers, substrate).evaluate(wavelength, angle, solver=elli.Solver2x2)
+        reverse = elli.Structure(substrate, list(reversed(film_layers)), air).evaluate(wavelength, internal_angle, solver=elli.Solver2x2)
+        per_pol = []
+        for k in ([0, 1] if polarization == "unpolarized" else [0] if polarization == "p" else [1]):
+            rf, tf = front.R_matrix[:, k, k], front.T_matrix[:, k, k]
+            rr, tr = reverse.R_matrix[:, k, k], reverse.T_matrix[:, k, k]
+            rb, tb = back.R_matrix[:, k, k], back.T_matrix[:, k, k]
+            rbr, tbr = back_reverse.R_matrix[:, k, k], back_reverse.T_matrix[:, k, k]
+            with np.errstate(all="ignore"):
+                denom = 1 - rr * rbr * attenuation**2
+                per_pol.append(np.array([tf * attenuation * tbr / denom,
+                                          rf + tf * tr * rbr * attenuation**2 / denom,
+                                          rb + tb * tbr * rr * attenuation**2 / denom]))
+        result = np.mean(per_pol, axis=0)
+        if not np.all(np.isfinite(result)):
+            raise ValueError("光谱计算产生非有限值；请检查模型和参数。")
+        return result
+
+    if not distributed:
+        result = at_thickness()
+    else:
+        vals = values[distributed[0]]
+        mu, sigma = vals["thickness"], vals["thickness_sigma_nm"]
+        lower_cdf = ndtr(-mu / sigma)
+        previous = None
+        for count in (16, 32, 64, 128, 256):
+            nodes, weights = np.polynomial.legendre.leggauss(count)
+            samples = mu + sigma * ndtri(lower_cdf + (1 - lower_cdf) * (nodes + 1) / 2)
+            result = sum(weight * at_thickness(sample) for sample, weight in zip(samples, weights)) / 2
+            if previous is not None and np.max(np.abs(result - previous)) < 1e-5:
+                break
+            previous = result
+        else:
+            raise ValueError("非均匀厚度积分未收敛；请缩小厚度标准差或改变波段。")
+    return dict(zip(("T", "Rf", "Rb"), result))
 
 
-def fit(layers, spectra, max_nfev=1000):
+def fit(layers, spectra, max_nfev=1000, settings=None):
     params, mapping = make_parameters(layers)
     if not spectra:
         raise ValueError("请至少导入一条光谱。")
     if not any(p.vary for p in params.values()):
         raise ValueError("请至少选择一个待拟合参数。")
+    for i, layer in enumerate(layers[1:], 1):
+        sigma = params[mapping[(i, "thickness_sigma_nm")]]
+        if sigma.vary and sigma.value <= 0:
+            raise ValueError(f"{layer.name}: 拟合厚度标准差时初值必须大于 0。")
 
     def residual(current):
         chunks = []
         for channel, (wavelength, measured) in spectra.items():
-            chunks.append(simulate(layers, current, mapping, wavelength)[channel] - measured)
+            chunks.append(simulate(layers, current, mapping, wavelength, **(settings or {}).get(channel, {}))[channel] - measured)
         return np.concatenate(chunks)
 
     initial = residual(params)
@@ -312,7 +371,7 @@ def fit(layers, spectra, max_nfev=1000):
     return result, mapping
 
 
-def scan_thickness(layers, spectra, layer_index, start, stop, count, n_initial, n_min, n_max):
+def scan_thickness(layers, spectra, layer_index, start, stop, count, n_initial, n_min, n_max, settings=None):
     """Optimize constant n and thickness from multiple thickness seeds."""
     if not 0 < layer_index < len(layers):
         raise ValueError("请选择要扫描的薄膜。")
@@ -340,7 +399,7 @@ def scan_thickness(layers, spectra, layer_index, start, stop, count, n_initial, 
     for seed in np.linspace(start, stop, int(count)):
         target.parameters["thickness"]["value"] = float(seed)
         try:
-            result, mapping = fit(work, spectra)
+            result, mapping = fit(work, spectra, settings=settings)
         except (ValueError, FloatingPointError, OverflowError) as exc:
             records.append({"初始厚度 (nm)": seed, "状态": str(exc), "RMSE": None})
             continue

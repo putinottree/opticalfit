@@ -42,3 +42,18 @@ def test_ui_add_duplicate_and_import_six_term_material():
     assert params["Tauc-Lorentz.A"]["value"] == 33
     assert params["Gaussian.A"]["value"] == 1
     assert not app.exception
+
+
+def test_oblique_settings_are_independent():
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
+    app.number_input(key="angle_T").set_value(45.0).run()
+    app.selectbox(key="polarization_T").set_value("p").run()
+    app.number_input(key="angle_Rf").set_value(60.0).run()
+    app.selectbox(key="polarization_Rf").set_value("s").run()
+    assert app.number_input(key="angle_T").value == 45.0
+    assert app.selectbox(key="polarization_T").value == "p"
+    assert app.number_input(key="angle_Rf").value == 60.0
+    assert app.selectbox(key="polarization_Rf").value == "s"
+    assert app.number_input(key="angle_Rb").value == 0
+    assert not app.exception
+    assert not app.error
