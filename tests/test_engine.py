@@ -61,7 +61,7 @@ def test_incoherent_stack_matches_phase_average_for_absorbing_films():
         assert spectrum[channel][0] == pytest.approx(np.mean(averages[channel]), abs=1e-10)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", [model for model in MODELS if model != "Tabulated n,k"])
 def test_each_model_is_finite(model):
     layers = [substrate(), Layer("film", [model], defaults([model], 100))]
     params, mapping = make_parameters(layers)

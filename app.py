@@ -1,5 +1,6 @@
 import hashlib
 import json
+from copy import deepcopy
 
 import numpy as np
 import pandas as pd
@@ -7,7 +8,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from optifit.data import read_spectrum
-from optifit.engine import MODELS, Layer, defaults, fit, make_parameters, optical_constants, simulate
+from optifit.engine import MODELS, Layer, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
+from optifit.material import load_material, load_table, material_json
 
 
 st.set_page_config(page_title="OptiFit Studio", layout="wide")
@@ -23,21 +25,74 @@ with st.sidebar:
     signal_unit = st.selectbox("光谱值单位", ["fraction", "%"])
     st.caption("fraction 为 0–1；% 为 0–100。每个文件必须使用相同单位。")
 
+if "layer_values" not in st.session_state:
+    st.session_state.layer_values = {}
+if "editor_revisions" not in st.session_state:
+    st.session_state.editor_revisions = {}
+
+
+def set_layer(index, layer):
+    st.session_state.layer_values[index] = {
+        "parameters": layer.parameters, "table": layer.table, "models": layer.models,
+    }
+    st.session_state[f"name_{index}"] = layer.name
+    st.session_state[f"models_{index}"] = layer.models
+    st.session_state.editor_revisions[index] = st.session_state.editor_revisions.get(index, 0) + 1
+
+
+pending = st.session_state.pop("pending_layers", {})
+for index, layer in pending.items():
+    set_layer(index, layer)
+
 layers = []
 for index in range(layer_count + 1):
     substrate = index == 0
     title = "基底 · thick film (mm)" if substrate else f"薄膜 {index} · thin film (nm)"
     with st.expander(title, expanded=index <= 1):
+        uploaded_material = st.file_uploader("导入 OptiFit 材料 JSON", type=["json"], key=f"material_{index}")
+        if st.button("应用导入材料", key=f"import_{index}"):
+            try:
+                if uploaded_material is None:
+                    raise ValueError("请先选择材料 JSON。")
+                imported = load_material(uploaded_material.getvalue())
+                # Thickness is sample-specific; retain the current layer's thickness settings.
+                prior = st.session_state.layer_values.get(index, {}).get("parameters", {})
+                if "thickness" in prior:
+                    imported.parameters["thickness"] = prior["thickness"].copy()
+                st.session_state.pending_layers = {index: imported}
+                st.session_state.pop("fit_result", None)
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"导入失败: {exc}")
         name = st.text_input("材料名称", value="基底" if substrate else f"薄膜 {index}", key=f"name_{index}")
         models = st.multiselect("Models · 材料类型 all", MODELS, default=["Cauchy"], key=f"models_{index}")
         if not models:
             st.warning("请选择至少一个模型。")
         else:
             initial = defaults(models, 1.0 if substrate else 100.0, substrate)
+            prior = st.session_state.layer_values.get(index, {})
+            if prior and prior.get("models") != list(models):
+                st.session_state.editor_revisions[index] = st.session_state.editor_revisions.get(index, 0) + 1
+            for param, spec in prior.get("parameters", {}).items():
+                if param in initial:
+                    initial[param] = spec.copy()
+            table_data = prior.get("table")
+            if "Tabulated n,k" in models:
+                table_file = st.file_uploader("导入 wavelength_nm,n,k 或 wavelength_nm,eps1,eps2 CSV", type=["csv"], key=f"nk_table_{index}_{st.session_state.editor_revisions.get(index, 0)}")
+                if table_file:
+                    try:
+                        table_data = load_table(table_file)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                        st.stop()
+                if table_data is None:
+                    st.warning("请导入 n,k 表格 CSV，或导入包含表格的材料 JSON。")
+                    st.stop()
+                initial["eps_inf"].update(value=1.0, vary=False)
             table = pd.DataFrame.from_dict(initial, orient="index")
             table.index.name = "参数"
             edited = st.data_editor(
-                table, key=f"parameters_{index}_{'_'.join(models)}",
+                table, key=f"parameters_{index}_{'_'.join(models)}_{st.session_state.editor_revisions.get(index, 0)}",
                 column_config={
                     "value": st.column_config.NumberColumn("初值"),
                     "min": st.column_config.NumberColumn("下限"),
@@ -46,7 +101,9 @@ for index in range(layer_count + 1):
                 },
                 disabled=["参数"], use_container_width=True,
             )
-            layers.append(Layer(name, list(models), edited.to_dict(orient="index")))
+            layer = Layer(name, list(models), edited.to_dict(orient="index"), table_data if "Tabulated n,k" in models else None)
+            st.session_state.layer_values[index] = {"parameters": layer.parameters, "table": layer.table, "models": layer.models}
+            layers.append(layer)
 
 st.header("测量光谱")
 columns = st.columns(3)
@@ -76,23 +133,97 @@ except (ValueError, TypeError, KeyError) as exc:
     st.error(f"参数错误: {exc}")
     st.stop()
 
-signature = hashlib.sha256(json.dumps({
-    "layers": [vars(layer) for layer in layers],
-    "spectra": {channel: [x.tolist(), y.tolist()] for channel, (x, y) in spectra.items()},
-}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+def input_signature(input_layers, input_spectra):
+    return hashlib.sha256(json.dumps({
+        "layers": [vars(layer) for layer in input_layers],
+        "spectra": {channel: [x.tolist(), y.tolist()] for channel, (x, y) in input_spectra.items()},
+    }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+signature = input_signature(layers, spectra)
+
+st.header("分阶段拟合")
+if layer_count:
+    scan_layer = st.selectbox("扫描的薄膜", range(1, len(layers)), format_func=lambda i: f"{i}: {layers[i].name}")
+    scan_cols = st.columns(5)
+    with scan_cols[0]:
+        scan_min = st.number_input("扫描起点 (nm)", min_value=0.000001, value=50.0)
+    with scan_cols[1]:
+        scan_max = st.number_input("扫描终点 (nm)", min_value=0.000001, value=500.0)
+    with scan_cols[2]:
+        scan_count = st.number_input("扫描初值数", min_value=2, max_value=100, value=10)
+    with scan_cols[3]:
+        scan_n = st.number_input("n 初值", min_value=0.01, max_value=10.0, value=1.8)
+    with scan_cols[4]:
+        scan_n_range = st.slider("n 拟合范围", min_value=0.01, max_value=10.0, value=(1.0, 4.0))
+    st.caption("每个厚度初值分别拟合选定层的透明常数 n 和厚度；其他层全部固定。最佳结果自动写入该层厚度及 eps_inf = n²，振子参数保留。")
+    if st.button("第一阶段：扫描厚度并拟合 n"):
+        try:
+            if layers[scan_layer].models == ["Tabulated n,k"]:
+                raise ValueError("表格材料不能接收 n² 背景；请先选择振子模型。")
+            with st.spinner("扫描并拟合中……"):
+                best, records = scan_thickness(layers, spectra, scan_layer, scan_min, scan_max,
+                                               scan_count, scan_n, *scan_n_range)
+            updated = layers[scan_layer]
+            eps_spec = updated.parameters["eps_inf"]
+            if not eps_spec["min"] <= best["n"] ** 2 <= eps_spec["max"]:
+                raise ValueError("拟合 n² 超出目标层 eps_inf 的上下限，请调整范围。")
+            stage_one = deepcopy(layers)
+            stage_one[scan_layer].models = ["Cauchy"]
+            stage_one[scan_layer].table = None
+            stage_one[scan_layer].parameters = defaults(["Cauchy"], best["thickness"])
+            stage_one[scan_layer].parameters["thickness"] = {**updated.parameters["thickness"], "value": best["thickness"]}
+            stage_one[scan_layer].parameters["Cauchy.n0"]["value"] = best["n"]
+            stage_params, stage_mapping = make_parameters(stage_one)
+            stage_curves = {
+                channel: (x, y, simulate(stage_one, stage_params, stage_mapping, x)[channel])
+                for channel, (x, y) in spectra.items()
+            }
+            updated.parameters["thickness"]["value"] = best["thickness"]
+            eps_spec["value"] = best["n"] ** 2
+            st.session_state.scan_result = {"best": best, "records": records, "layer": updated.name,
+                                            "curves": stage_curves}
+            st.session_state.pending_layers = {scan_layer: updated}
+            st.session_state.pop("fit_result", None)
+            st.rerun()
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            st.error(f"扫描失败: {exc}")
+    if st.session_state.get("scan_result"):
+        scan_result = st.session_state.scan_result
+        st.info(f"历史扫描 {scan_result['layer']}: n={scan_result['best']['n']:.6g}, d={scan_result['best']['thickness']:.6g} nm, RMSE={scan_result['best']['rmse']:.6g}；结果已写入初值。")
+        with st.expander("查看扫描记录"):
+            st.dataframe(pd.DataFrame(scan_result["records"]), use_container_width=True)
+            stage_plot = go.Figure()
+            for channel, (x, measured, predicted) in scan_result["curves"].items():
+                stage_plot.add_scatter(x=x, y=measured, name=f"{channel} 测量", mode="markers")
+                stage_plot.add_scatter(x=x, y=predicted, name=f"{channel} 第一阶段")
+            stage_plot.update_layout(xaxis_title="波长 (nm)", yaxis_title="强度 (0–1)")
+            st.plotly_chart(stage_plot, use_container_width=True)
+    st.caption("第二阶段使用表格中的初值拟合选定振子；加入振子后其非零贡献可能使折射率与第一阶段有所变化。成功拟合自动写回初值，可继续添加模型。")
 
 if st.button("开始联合拟合", type="primary"):
     try:
+        fit_layers = deepcopy(layers)
+        previous = st.session_state.get("fit_result")
+        if previous and previous["signature"] == signature:
+            for i, layer in enumerate(fit_layers):
+                for name in layer.parameters:
+                    layer.parameters[name]["value"] = previous["values"][mapping[(i, name)]]
         with st.spinner("正在拟合，请稍候……"):
-            result, mapping = fit(layers, spectra)
+            result, mapping = fit(fit_layers, spectra)
+        for i, layer in enumerate(fit_layers):
+            for name in layer.parameters:
+                layer.parameters[name]["value"] = result.params[mapping[(i, name)]].value
         st.session_state.fit_result = {
-            "signature": signature,
+            "signature": input_signature(fit_layers, spectra),
             "values": {key: par.value for key, par in result.params.items()},
             "stderr": {key: par.stderr for key, par in result.params.items()},
             "message": str(result.message),
             "nfev": result.nfev,
             "rmse": float(np.sqrt(np.mean(result.residual ** 2))),
         }
+        st.session_state.pending_layers = dict(enumerate(fit_layers))
+        st.rerun()
     except (ValueError, FloatingPointError, OverflowError) as exc:
         st.session_state.pop("fit_result", None)
         st.error(f"拟合失败: {exc}")
@@ -110,7 +241,15 @@ if spectra:
     wavelengths = np.unique(np.concatenate([wavelength for wavelength, _ in spectra.values()]))
 else:
     st.info("未导入光谱：显示 400–1000 nm 的初始模拟。")
-    wavelengths = np.linspace(400, 1000, 301)
+    lower, upper = 400.0, 1000.0
+    for layer in layers:
+        if layer.table:
+            lower = max(lower, layer.table["wavelength_nm"][0])
+            upper = min(upper, layer.table["wavelength_nm"][-1])
+    if lower >= upper:
+        st.error("表格材料与默认 400–1000 nm 区间无重叠；请导入范围内的测量光谱。")
+        st.stop()
+    wavelengths = np.linspace(lower, upper, 301)
 
 try:
     calculated = simulate(layers, params, mapping, wavelengths)
@@ -138,6 +277,10 @@ try:
     st.plotly_chart(fig, use_container_width=True)
     st.download_button("下载所选材料 n/k/eps1/eps2 CSV", constants.to_csv(index=False).encode(),
                        file_name="optical_constants.csv", mime="text/csv")
+    values = {name: params[mapping[(selected, name)]].value for name in layers[selected].parameters}
+    material_content = material_json(layers[selected], values, wavelengths, refractive_index, epsilon)
+    st.download_button("保存所选材料（模型与光学常数 JSON）", material_content.encode("utf-8"),
+                       file_name="optifit_material.json", mime="application/json")
 
     rows = []
     for i, layer in enumerate(layers):

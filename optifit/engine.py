@@ -1,13 +1,12 @@
 """Normal-incidence optical model and bounded spectral inversion."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 
 import elli
 import lmfit
 import numpy as np
 
-
-MODELS = ("Cauchy", "Sellmeier", "Drude-Lorentz", "Tauc-Lorentz", "Cody-Lorentz", "Drude")
 
 # value, lower bound, upper bound, vary by default
 SPECS = {
@@ -43,7 +42,27 @@ SPECS = {
         "E0": (3.6, 0.01, 30.0, False),
         "Eu": (0.05, 0.001, 2.0, False),
     },
+    "Constant n": {"n": (1.5, 0.01, 10.0, True)},
+    "Cauchy custom": {"n0": (1.5, 0.01, 10.0, True), "f": (0.0, -10000.0, 10000.0, False), "e": (-2.0, -10.0, 10.0, False)},
+    "Cauchy Urbach": {"n0": (1.5, 0.01, 10.0, True), "B": (0.0, -10.0, 10.0, False),
+                       "C": (0.0, -10.0, 10.0, False), "D": (0.01, 0.0, 10.0, False),
+                       "Eg": (2.0, 0.01, 20.0, False), "Eu": (0.5, 0.01, 20.0, False)},
+    "Gaussian": {"A": (1.0, 0.0, 1000.0, True), "E": (3.0, 0.01, 30.0, False), "sigma": (1.0, 0.001, 30.0, False)},
+    "Lorentz energy": {"A": (5.0, 0.0, 1000.0, True), "E": (3.0, 0.01, 30.0, False), "gamma": (0.5, 0.0001, 20.0, False)},
+    "Lorentz wavelength": {"A": (1.0, 0.0, 1000.0, True), "lambda_r": (300.0, 0.01, 100000.0, False), "gamma": (100.0, 0.001, 100000.0, False)},
+    "Poles": {"A_ir": (0.1, 0.0, 1000.0, False), "A_uv": (1.0, 0.0, 1000.0, True), "E_uv": (6.0, 0.01, 100.0, False)},
+    "Polynomial": {"e0": (1.0, -1000.0, 1000.0, False), "f": (0.0, -1000.0, 1000.0, True), "e": (1.0, -10.0, 10.0, False)},
+    "Sellmeier custom": {"A": (0.1, 0.0, 1000.0, True), "e_A": (2.0, -10.0, 10.0, False),
+                          "B": (0.01, 0.000001, 10000.0, False), "e_B": (1.0, -10.0, 10.0, False)},
+    "Drude energy (pyElli)": {"A": (1.0, 0.0, 1000.0, True), "gamma": (0.1, 0.0001, 20.0, False)},
+    "Drude resistivity (pyElli)": {"rho_opt": (0.001, 0.00000001, 100.0, True), "tau_fs": (10.0, 0.001, 10000.0, False)},
+    "Tanguy": {"A": (1.0, 0.0, 1000.0, True), "d": (3.0, 1.01, 3.0, False),
+               "gamma": (0.1, 0.001, 10.0, False), "R": (0.1, 0.001, 10.0, False),
+               "Eg": (2.0, 0.01, 20.0, False), "a": (0.0, 0.0, 1000.0, False),
+               "b": (100.0, 0.0, 10000.0, False)},
+    "Tabulated n,k": {},
 }
+MODELS = tuple(SPECS)
 
 
 @dataclass
@@ -51,6 +70,7 @@ class Layer:
     name: str
     models: list[str]
     parameters: dict[str, dict]
+    table: dict | None = None
 
 
 def defaults(models, thickness, substrate=False):
@@ -76,7 +96,24 @@ def validate_layers(layers):
         expected = set(defaults(layer.models, 1))
         if set(layer.parameters) != expected:
             raise ValueError(f"{layer.name} 的参数与选定模型不一致。")
+        if "Tabulated n,k" in layer.models:
+            if layer.models != ["Tabulated n,k"]:
+                raise ValueError(f"{layer.name}: 表格材料不能与其他模型组合。")
+            if layer.parameters["eps_inf"]["value"] != 1 or layer.parameters["eps_inf"]["vary"]:
+                raise ValueError(f"{layer.name}: 表格材料的 eps_inf 必须固定为 1。")
+            try:
+                w = np.asarray(layer.table["wavelength_nm"], dtype=float)
+                n = np.asarray(layer.table["n"], dtype=float)
+                k = np.asarray(layer.table["k"], dtype=float)
+            except (TypeError, KeyError, ValueError) as exc:
+                raise ValueError(f"{layer.name}: 表格材料缺少有效的 wavelength_nm、n、k。") from exc
+            if (w.ndim != 1 or len(w) < 2 or n.shape != w.shape or k.shape != w.shape
+                    or not np.isfinite(w).all() or not np.isfinite(n).all() or not np.isfinite(k).all()
+                    or np.any(w <= 0) or np.any(np.diff(w) <= 0) or np.any(n < 0) or np.any(k < 0)):
+                raise ValueError(f"{layer.name}: 表格需要升序正波长和非负有限 n、k。")
         for name, p in layer.parameters.items():
+            if not isinstance(p, dict) or not isinstance(p.get("vary"), (bool, np.bool_)):
+                raise ValueError(f"{layer.name} / {name}: 参数格式或拟合开关无效。")
             vals = np.array([p["value"], p["min"], p["max"]], dtype=float)
             if not np.all(np.isfinite(vals)) or vals[1] >= vals[2] or not vals[1] <= vals[0] <= vals[2]:
                 raise ValueError(f"{layer.name} / {name}: 必须满足有限的下限 < 上限，且初值在范围内。")
@@ -109,7 +146,7 @@ def _values(layer_index, layer, params, mapping):
     return {name: params[mapping[(layer_index, name)]].value for name in layer.parameters}
 
 
-def _dispersion(models, values):
+def _dispersion(models, values, table=None):
     # All selected contributions are summed in epsilon, with exactly one background.
     contributions = []
     for model in models:
@@ -129,6 +166,33 @@ def _dispersion(models, values):
         elif model == "Cody-Lorentz":
             p["Et"] = p["Eg"] + p.pop("Et_minus_Eg")
             contributions.append((elli.CodyLorentz(**p), 0.0))
+        elif model == "Constant n":
+            contributions.append((elli.ConstantRefractiveIndex(**p), 1.0))
+        elif model == "Cauchy custom":
+            contributions.append((elli.CauchyCustomExponent(n0=p["n0"]).add(f=p["f"], e=p["e"]), 1.0))
+        elif model == "Cauchy Urbach":
+            contributions.append((elli.CauchyUrbach(**p), 1.0))
+        elif model == "Gaussian":
+            contributions.append((elli.Gaussian().add(**p), 0.0))
+        elif model == "Lorentz energy":
+            contributions.append((elli.LorentzEnergy().add(**p), 1.0))
+        elif model == "Lorentz wavelength":
+            contributions.append((elli.LorentzLambda().add(**p), 1.0))
+        elif model == "Poles":
+            contributions.append((elli.Poles(**p), 0.0))
+        elif model == "Polynomial":
+            contributions.append((elli.Polynomial(e0=p["e0"]).add(f=p["f"], e=p["e"]), 0.0))
+        elif model == "Sellmeier custom":
+            contributions.append((elli.SellmeierCustomExponent().add(**p), 0.0))
+        elif model == "Drude energy (pyElli)":
+            contributions.append((elli.DrudeEnergy(**p), 0.0))
+        elif model == "Drude resistivity (pyElli)":
+            contributions.append((elli.DrudeResistivity(rho_opt=p["rho_opt"], tau=p["tau_fs"] * 1e-15), 0.0))
+        elif model == "Tanguy":
+            contributions.append((elli.Tanguy(**p), 1.0))
+        elif model == "Tabulated n,k":
+            contributions.append((elli.Table(lbda=table["wavelength_nm"],
+                                             n=np.array(table["n"]) + 1j * np.array(table["k"])), 1.0))
 
     class Combined(elli.Dispersion):
         single_params_template = {}
@@ -145,7 +209,7 @@ def _dispersion(models, values):
 
 def optical_constants(layer_index, layers, params, mapping, wavelength):
     wavelength = np.asarray(wavelength, dtype=float)
-    dispersion = _dispersion(layers[layer_index].models, _values(layer_index, layers[layer_index], params, mapping))
+    dispersion = _dispersion(layers[layer_index].models, _values(layer_index, layers[layer_index], params, mapping), layers[layer_index].table)
     with np.errstate(all="ignore"):
         epsilon = dispersion.get_dielectric(wavelength)
         index = dispersion.get_refractive_index(wavelength)
@@ -164,7 +228,7 @@ def simulate(layers, params, mapping, wavelength):
     if wavelength.ndim != 1 or not len(wavelength) or np.any(~np.isfinite(wavelength)) or np.any(wavelength <= 0):
         raise ValueError("波长必须是正的有限数值。")
     indices = [optical_constants(i, layers, params, mapping, wavelength)[0] for i in range(len(layers))]
-    materials = [_dispersion(layer.models, _values(i, layer, params, mapping)).get_mat()
+    materials = [_dispersion(layer.models, _values(i, layer, params, mapping), layer.table).get_mat()
                  for i, layer in enumerate(layers)]
     air = elli.Cauchy(n0=1).get_mat()
     substrate = materials[0]
@@ -208,3 +272,48 @@ def fit(layers, spectra, max_nfev=1000):
     if not result.success:
         raise ValueError(f"拟合未收敛: {result.message}")
     return result, mapping
+
+
+def scan_thickness(layers, spectra, layer_index, start, stop, count, n_initial, n_min, n_max):
+    """Optimize constant n and thickness from multiple thickness seeds."""
+    if not 0 < layer_index < len(layers):
+        raise ValueError("请选择要扫描的薄膜。")
+    if not (np.isfinite([start, stop, n_initial, n_min, n_max]).all()
+            and 0 < start <= stop and count >= 2 and 0 < n_min < n_max
+            and 0.01 <= n_min <= n_initial <= n_max <= 10):
+        raise ValueError("扫描范围、点数或折射率初值/范围无效。")
+    bounds = layers[layer_index].parameters["thickness"]
+    if start < bounds["min"] or stop > bounds["max"]:
+        raise ValueError("扫描范围必须在该薄膜厚度参数的上下限之内。")
+    work = deepcopy(layers)
+    for layer in work:
+        for spec in layer.parameters.values():
+            spec["vary"] = False
+    target = work[layer_index]
+    target.models = ["Cauchy"]
+    target.table = None
+    target.parameters = defaults(target.models, start)
+    for spec in target.parameters.values():
+        spec["vary"] = False
+    target.parameters["thickness"].update(min=bounds["min"], max=bounds["max"], vary=True)
+    target.parameters["Cauchy.n0"].update(value=n_initial, min=n_min, max=n_max, vary=True)
+    best = None
+    records = []
+    for seed in np.linspace(start, stop, int(count)):
+        target.parameters["thickness"]["value"] = float(seed)
+        try:
+            result, mapping = fit(work, spectra)
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            records.append({"初始厚度 (nm)": seed, "状态": str(exc), "RMSE": None})
+            continue
+        rmse = float(np.sqrt(np.mean(result.residual ** 2)))
+        records.append({"初始厚度 (nm)": seed, "状态": "收敛", "RMSE": rmse,
+                        "拟合厚度 (nm)": result.params[mapping[(layer_index, "thickness")]].value,
+                        "拟合 n": result.params[mapping[(layer_index, "Cauchy.n0")]].value})
+        if best is None or rmse < best["rmse"]:
+            best = {"n": result.params[mapping[(layer_index, "Cauchy.n0")]].value,
+                    "thickness": result.params[mapping[(layer_index, "thickness")]].value,
+                    "rmse": rmse}
+    if best is None:
+        raise ValueError("所有扫描初值均未收敛: " + "; ".join(str(r["状态"]) for r in records))
+    return best, records
