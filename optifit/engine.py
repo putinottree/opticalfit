@@ -317,3 +317,29 @@ def scan_thickness(layers, spectra, layer_index, start, stop, count, n_initial, 
     if best is None:
         raise ValueError("所有扫描初值均未收敛: " + "; ".join(str(r["状态"]) for r in records))
     return best, records
+
+
+def apply_scan_result(layer, best):
+    """Transfer the transparent baseline without counting index-model baselines twice."""
+    updated = deepcopy(layer)
+    if "Tabulated n,k" in updated.models:
+        raise ValueError("表格材料不能接收扫描背景；请先选择参数化模型。")
+    epsilon = best["n"] ** 2
+    eps_spec = updated.parameters["eps_inf"]
+    if not eps_spec["min"] <= epsilon <= eps_spec["max"]:
+        raise ValueError("拟合 n² 超出目标层 eps_inf 的上下限，请调整范围。")
+    d_spec = updated.parameters["thickness"]
+    if not d_spec["min"] <= best["thickness"] <= d_spec["max"]:
+        raise ValueError("扫描厚度超出目标层厚度上下限。")
+    baselines = {"Cauchy.n0": 1.0, "Cauchy custom.n0": 1.0,
+                 "Cauchy Urbach.n0": 1.0, "Constant n.n": 1.0,
+                 "Polynomial.e0": 0.0}
+    for name, value in baselines.items():
+        if name in updated.parameters:
+            spec = updated.parameters[name]
+            if not spec["min"] <= value <= spec["max"]:
+                raise ValueError(f"{name} 的范围须包含 {value}，避免重复计入折射率背景。")
+            spec["value"] = value
+    updated.parameters["thickness"]["value"] = best["thickness"]
+    eps_spec["value"] = epsilon
+    return updated

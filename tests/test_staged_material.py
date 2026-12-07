@@ -3,8 +3,9 @@ from io import BytesIO
 import elli
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
-from optifit.engine import Layer, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
+from optifit.engine import Layer, apply_scan_result, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
 from optifit.material import load_material, load_table, material_json
 
 
@@ -41,6 +42,51 @@ def test_scan_and_followup_inherit_values():
     assert result.params[mapping[(1, "Tauc-Lorentz.A")]].value < 0.001
     assert result.params[mapping[(1, "thickness")]].value == pytest.approx(best["thickness"])
     assert result.params[mapping[(1, "eps_inf")]].value == pytest.approx(best["n"]**2)
+
+
+@pytest.mark.parametrize("model", ["Cauchy", "Constant n", "Cauchy custom", "Cauchy Urbach", "Polynomial"])
+def test_scan_transfer_does_not_duplicate_background(model):
+    layers = system(model)
+    if model == "Cauchy Urbach":
+        layers[1].parameters["Cauchy Urbach.D"]["value"] = 0
+    before = layers[1]
+    after = apply_scan_result(before, {"n": 1.9, "thickness": 175})
+    assert before.parameters["thickness"]["value"] == 150
+    params, mapping = make_parameters([layers[0], after])
+    index, _ = optical_constants(1, [layers[0], after], params, mapping, np.array([400., 600., 800.]))
+    np.testing.assert_allclose(index, 1.9)
+    assert params[mapping[(1, "thickness")]].value == 175
+
+
+def test_scan_rejects_baseline_outside_bounds():
+    layer = system("Cauchy")[1]
+    layer.parameters["Cauchy.n0"]["min"] = 1.2
+    with pytest.raises(ValueError, match="Cauchy.n0"):
+        apply_scan_result(layer, {"n": 1.9, "thickness": 150})
+
+
+def test_tauc_real_part_matches_kramers_kronig_integral():
+    eg, e0, width, amplitude = 1.5, 3.5, 0.8, 25.0
+    layers = system()
+    layer = layers[1]
+    for name, value in {"Eg": eg, "E_minus_Eg": e0-eg, "A": amplitude, "C_over_E": width/e0}.items():
+        layer.parameters[f"Tauc-Lorentz.{name}"]["value"] = value
+    p, mapping = make_parameters(layers)
+    energies = np.array([1., 2., 3., 5.])
+    wavelength = elli.conversion_wavelength_energy(energies)
+    _, eps = optical_constants(1, layers, p, mapping, wavelength)
+
+    def eps2(x):
+        return amplitude * e0 * width * (x-eg)**2 / (((x*x-e0*e0)**2 + width*width*x*x) * x)
+
+    for energy, calculated in zip(energies, eps):
+        if energy > eg:
+            integral = quad(lambda x: x * eps2(x) / (x + energy), eg, 1000,
+                            weight="cauchy", wvar=energy)[0]
+        else:
+            integral = quad(lambda x: x * eps2(x) / (x*x - energy*energy), eg, 1000)[0]
+        tail = quad(lambda x: x * eps2(x) / (x*x - energy*energy), 1000, np.inf)[0]
+        assert calculated.real - layer.parameters["eps_inf"]["value"] == pytest.approx(2*(integral+tail)/np.pi, abs=1e-8)
 
 
 def test_tauc_parameters_recover_with_absorbing_data():

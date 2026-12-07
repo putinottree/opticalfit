@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from optifit.data import read_spectrum
-from optifit.engine import MODELS, Layer, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
+from optifit.engine import MODELS, Layer, apply_scan_result, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
 from optifit.material import load_material, load_table, material_json
 
 
@@ -156,7 +156,7 @@ if layer_count:
         scan_n = st.number_input("n 初值", min_value=0.01, max_value=10.0, value=1.8)
     with scan_cols[4]:
         scan_n_range = st.slider("n 拟合范围", min_value=0.01, max_value=10.0, value=(1.0, 4.0))
-    st.caption("每个厚度初值分别拟合选定层的透明常数 n 和厚度；其他层全部固定。最佳结果自动写入该层厚度及 eps_inf = n²，振子参数保留。")
+    st.caption("每个厚度初值分别拟合选定层的透明常数 n 和厚度（背景 ε=n²）；其他层全部固定。最佳结果写入厚度及 eps_inf。为避免背景重复，折射率模型常数项重置为 1，Polynomial.e0 重置为 0；其他参数保留。")
     if st.button("第一阶段：扫描厚度并拟合 n"):
         try:
             if layers[scan_layer].models == ["Tabulated n,k"]:
@@ -164,10 +164,7 @@ if layer_count:
             with st.spinner("扫描并拟合中……"):
                 best, records = scan_thickness(layers, spectra, scan_layer, scan_min, scan_max,
                                                scan_count, scan_n, *scan_n_range)
-            updated = layers[scan_layer]
-            eps_spec = updated.parameters["eps_inf"]
-            if not eps_spec["min"] <= best["n"] ** 2 <= eps_spec["max"]:
-                raise ValueError("拟合 n² 超出目标层 eps_inf 的上下限，请调整范围。")
+            updated = apply_scan_result(layers[scan_layer], best)
             stage_one = deepcopy(layers)
             stage_one[scan_layer].models = ["Cauchy"]
             stage_one[scan_layer].table = None
@@ -179,8 +176,6 @@ if layer_count:
                 channel: (x, y, simulate(stage_one, stage_params, stage_mapping, x)[channel])
                 for channel, (x, y) in spectra.items()
             }
-            updated.parameters["thickness"]["value"] = best["thickness"]
-            eps_spec["value"] = best["n"] ** 2
             st.session_state.scan_result = {"best": best, "records": records, "layer": updated.name,
                                             "curves": stage_curves}
             st.session_state.pending_layers = {scan_layer: updated}
