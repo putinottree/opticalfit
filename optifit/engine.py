@@ -65,6 +65,19 @@ SPECS = {
 MODELS = tuple(SPECS)
 
 
+def model_instances(models):
+    """Keep legacy names for the first occurrence; suffix further instances."""
+    counts = {}
+    for model in models:
+        counts[model] = counts.get(model, 0) + 1
+        yield model, model if counts[model] == 1 else f"{model}#{counts[model]}"
+
+
+def oscillator_count(models):
+    # These are composite models with two independently parameterized terms.
+    return sum(2 if model in {"Drude-Lorentz", "Poles", "Tanguy"} else 1 for model in models)
+
+
 @dataclass
 class Layer:
     name: str
@@ -79,20 +92,44 @@ def defaults(models, thickness, substrate=False):
         "thickness": dict(value=thickness, min=0.000001, max=100.0 if substrate else 100000.0, vary=not substrate),
         "eps_inf": dict(value=1.0, min=0.01, max=100.0, vary=False),
     }
-    for model in models:
+    for model, instance in model_instances(models):
         for name, (value, lower, upper, vary) in SPECS[model].items():
-            data[f"{model}.{name}"] = dict(value=value, min=lower, max=upper, vary=vary)
+            data[f"{instance}.{name}"] = dict(value=value, min=lower, max=upper, vary=vary)
     return data
 
 
-def validate_layers(layers):
+def carry_parameters(prior, models, thickness, substrate=False):
+    """Keep the parameters of unchanged slots when occurrence numbers shift."""
+    data = defaults(models, thickness, substrate)
+    if not prior:
+        return data
+    old_parameters = prior.get("parameters", {})
+    for name in ("thickness", "eps_inf"):
+        if name in old_parameters:
+            data[name] = old_parameters[name].copy()
+    old_instances = list(model_instances(prior.get("models", [])))
+    new_instances = list(model_instances(models))
+    for (old_model, old_instance), (new_model, new_instance) in zip(old_instances, new_instances):
+        if old_model != new_model:
+            continue
+        for param in SPECS[new_model]:
+            old_name = f"{old_instance}.{param}"
+            if old_name in old_parameters:
+                data[f"{new_instance}.{param}"] = old_parameters[old_name].copy()
+    return data
+
+
+def validate_layers(layers, material_only=False):
     if not layers:
         raise ValueError("必须包含一个基底。")
-    for layer in layers:
-        if not layer.models or len(set(layer.models)) != len(layer.models):
-            raise ValueError(f"{layer.name} 必须选择至少一个且不重复的模型。")
-        if any(model not in SPECS for model in layer.models):
+    for i, layer in enumerate(layers):
+        if not isinstance(layer.models, list) or not layer.models:
+            raise ValueError(f"{layer.name} 必须选择至少一个模型。")
+        if any(not isinstance(model, str) or model not in SPECS for model in layer.models):
             raise ValueError(f"{layer.name} 包含未知模型。")
+        limit = 6 if material_only or i > 0 else 3
+        if oscillator_count(layer.models) > limit:
+            raise ValueError(f"{layer.name}: 振子数不能超过 {limit}（Drude-Lorentz、Poles、Tanguy 计为 2）。")
         expected = set(defaults(layer.models, 1))
         if set(layer.parameters) != expected:
             raise ValueError(f"{layer.name} 的参数与选定模型不一致。")
@@ -111,6 +148,7 @@ def validate_layers(layers):
                     or not np.isfinite(w).all() or not np.isfinite(n).all() or not np.isfinite(k).all()
                     or np.any(w <= 0) or np.any(np.diff(w) <= 0) or np.any(n < 0) or np.any(k < 0)):
                 raise ValueError(f"{layer.name}: 表格需要升序正波长和非负有限 n、k。")
+        instances = {instance: model for model, instance in model_instances(layer.models)}
         for name, p in layer.parameters.items():
             if not isinstance(p, dict) or not isinstance(p.get("vary"), (bool, np.bool_)):
                 raise ValueError(f"{layer.name} / {name}: 参数格式或拟合开关无效。")
@@ -123,8 +161,8 @@ def validate_layers(layers):
                 raise ValueError(f"{layer.name}: eps_inf 下限必须大于 0。")
             # The physical domain is enforced for the entire optimizer search, not just its start.
             if "." in name:
-                model, param = name.split(".", 1)
-                required = SPECS[model][param]
+                instance, param = name.split(".", 1)
+                required = SPECS[instances[instance]][param]
                 if vals[1] < required[1] or vals[2] > required[2]:
                     raise ValueError(f"{layer.name} / {name}: 范围必须位于 [{required[1]}, {required[2]}]。")
 
@@ -149,8 +187,8 @@ def _values(layer_index, layer, params, mapping):
 def _dispersion(models, values, table=None):
     # All selected contributions are summed in epsilon, with exactly one background.
     contributions = []
-    for model in models:
-        p = {key.split(".", 1)[1]: value for key, value in values.items() if key.startswith(model + ".")}
+    for model, instance in model_instances(models):
+        p = {key.split(".", 1)[1]: value for key, value in values.items() if key.startswith(instance + ".")}
         if model == "Cauchy":
             contributions.append((elli.Cauchy(**p), 1.0))
         elif model == "Sellmeier":
@@ -331,11 +369,13 @@ def apply_scan_result(layer, best):
     d_spec = updated.parameters["thickness"]
     if not d_spec["min"] <= best["thickness"] <= d_spec["max"]:
         raise ValueError("扫描厚度超出目标层厚度上下限。")
-    baselines = {"Cauchy.n0": 1.0, "Cauchy custom.n0": 1.0,
-                 "Cauchy Urbach.n0": 1.0, "Constant n.n": 1.0,
-                 "Polynomial.e0": 0.0}
-    for name, value in baselines.items():
-        if name in updated.parameters:
+    baselines = {"Cauchy": ("n0", 1.0), "Cauchy custom": ("n0", 1.0),
+                 "Cauchy Urbach": ("n0", 1.0), "Constant n": ("n", 1.0),
+                 "Polynomial": ("e0", 0.0)}
+    for model, instance in model_instances(updated.models):
+        if model in baselines:
+            parameter, value = baselines[model]
+            name = f"{instance}.{parameter}"
             spec = updated.parameters[name]
             if not spec["min"] <= value <= spec["max"]:
                 raise ValueError(f"{name} 的范围须包含 {value}，避免重复计入折射率背景。")

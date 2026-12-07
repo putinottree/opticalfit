@@ -5,14 +5,14 @@ import json
 import numpy as np
 import pandas as pd
 
-from .engine import Layer, defaults, make_parameters, validate_layers
+from .engine import Layer, defaults, validate_layers
 
 
 def material_json(layer, values, wavelengths, index, epsilon):
     parameters = {name: {**spec, "value": float(values[name]), "vary": name == "thickness"}
                   for name, spec in layer.parameters.items()}
     material = Layer(layer.name, layer.models, parameters, layer.table)
-    validate_layers([material])
+    validate_layers([material], material_only=True)
     return json.dumps({
         "format": "optifit-material", "version": 1,
         "name": material.name, "models": material.models, "parameters": material.parameters,
@@ -31,8 +31,7 @@ def load_material(content):
         layer = Layer(data["name"], data["models"], data["parameters"], data.get("table"))
         if not isinstance(layer.name, str) or not isinstance(layer.models, list) or not isinstance(layer.parameters, dict):
             raise ValueError("材料字段格式无效。")
-        validate_layers([layer])
-        make_parameters([layer])
+        validate_layers([layer], material_only=True)
         return layer
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError(f"材料 JSON 格式无效: {exc}") from exc

@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from optifit.data import read_spectrum
-from optifit.engine import MODELS, Layer, apply_scan_result, defaults, fit, make_parameters, optical_constants, scan_thickness, simulate
+from optifit.engine import MODELS, Layer, apply_scan_result, carry_parameters, defaults, fit, make_parameters, optical_constants, oscillator_count, scan_thickness, simulate
 from optifit.material import load_material, load_table, material_json
 
 
@@ -36,7 +36,9 @@ def set_layer(index, layer):
         "parameters": layer.parameters, "table": layer.table, "models": layer.models,
     }
     st.session_state[f"name_{index}"] = layer.name
-    st.session_state[f"models_{index}"] = layer.models
+    st.session_state[f"model_count_{index}"] = len(layer.models)
+    for position, model in enumerate(layer.models):
+        st.session_state[f"model_{index}_{position}"] = model
     st.session_state.editor_revisions[index] = st.session_state.editor_revisions.get(index, 0) + 1
 
 
@@ -55,6 +57,9 @@ for index in range(layer_count + 1):
                 if uploaded_material is None:
                     raise ValueError("请先选择材料 JSON。")
                 imported = load_material(uploaded_material.getvalue())
+                limit = 3 if substrate else 6
+                if oscillator_count(imported.models) > limit:
+                    raise ValueError(f"该层最多支持 {limit} 个振子；Drude-Lorentz、Poles、Tanguy 计为 2。")
                 # Thickness is sample-specific; retain the current layer's thickness settings.
                 prior = st.session_state.layer_values.get(index, {}).get("parameters", {})
                 if "thickness" in prior:
@@ -65,17 +70,26 @@ for index in range(layer_count + 1):
             except ValueError as exc:
                 st.error(f"导入失败: {exc}")
         name = st.text_input("材料名称", value="基底" if substrate else f"薄膜 {index}", key=f"name_{index}")
-        models = st.multiselect("Models · 材料类型 all", MODELS, default=["Cauchy"], key=f"models_{index}")
+        model_count = st.number_input("模型槽位数", min_value=1, max_value=3 if substrate else 6,
+                                      value=1, step=1, key=f"model_count_{index}")
+        models = []
+        prior_models = st.session_state.layer_values.get(index, {}).get("models", ["Cauchy"])
+        for position in range(model_count):
+            default_model = prior_models[position] if position < len(prior_models) else "Tauc-Lorentz"
+            models.append(st.selectbox(f"槽位 {position + 1} · Models", MODELS,
+                                       index=MODELS.index(default_model), key=f"model_{index}_{position}"))
+        count = oscillator_count(models)
+        limit = 3 if substrate else 6
+        st.caption(f"当前模型项计数：{count} / {limit}。每个槽位独立；复合模型 Drude-Lorentz、Poles、Tanguy 计 2。表格材料只可单独使用。")
+        if count > limit:
+            st.error(f"超过本层振子数量上限 {limit}；请减少槽位或改用单振子模型。")
         if not models:
             st.warning("请选择至少一个模型。")
         else:
-            initial = defaults(models, 1.0 if substrate else 100.0, substrate)
             prior = st.session_state.layer_values.get(index, {})
             if prior and prior.get("models") != list(models):
                 st.session_state.editor_revisions[index] = st.session_state.editor_revisions.get(index, 0) + 1
-            for param, spec in prior.get("parameters", {}).items():
-                if param in initial:
-                    initial[param] = spec.copy()
+            initial = carry_parameters(prior, models, 1.0 if substrate else 100.0, substrate)
             table_data = prior.get("table")
             if "Tabulated n,k" in models:
                 table_file = st.file_uploader("导入 wavelength_nm,n,k 或 wavelength_nm,eps1,eps2 CSV", type=["csv"], key=f"nk_table_{index}_{st.session_state.editor_revisions.get(index, 0)}")
