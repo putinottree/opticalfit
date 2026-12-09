@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from optifit.colorimetry import VISIBLE_NM, compare_colors, spectral_color, visible_wavelengths
 from optifit.data import read_spectrum
 from optifit.engine import MODELS, Layer, apply_scan_result, carry_parameters, defaults, fit, make_parameters, optical_constants, oscillator_count, scan_thickness, simulate
 from optifit.material import load_material, load_table, material_json
@@ -330,6 +331,77 @@ try:
         output[f"{channel}_polarization"] = setting["polarization"]
     st.download_button("下载拟合光谱 CSV", output.to_csv(index=False).encode(),
                        file_name="spectra.csv", mime="text/csv")
+
+    st.subheader("颜色与色差")
+    st.caption("CIE D65 · 1931 2° 标准观察者 · ΔE00；反射与透射均以 D65 光照计算，色块为 sRGB 近似。测量须覆盖 380–780 nm，间距不超过 20 nm，不外推。")
+    model_label = "拟合" if saved else "当前模型（初值）"
+    st.caption("有完整测量时，模型使用同一测量采样并插值到 1 nm 以比较颜色；否则使用 1 nm 模型采样。没有测量覆盖的波段依赖模型外推，结果可能不可靠。"
+               + (" 当前未完成联合拟合，模型颜色不代表拟合结果。" if not saved else ""))
+    color_rows = []
+    color_differences = []
+    color_fig = go.Figure()
+    color_cache = {}
+    swatches = st.columns(3)
+    for column, channel in zip(swatches, ("T", "Rf", "Rb")):
+        with column:
+            st.markdown(f"**{channel}**")
+            computed = {}
+            if channel in spectra:
+                try:
+                    computed["测量"] = spectral_color(*spectra[channel])
+                except ValueError as exc:
+                    st.warning(f"测量颜色不可用：{exc}")
+            else:
+                st.caption("测量颜色不可用：未导入光谱。")
+            try:
+                setting = settings[channel]
+                model_wavelengths = visible_wavelengths(spectra[channel][0]) if "测量" in computed else VISIBLE_NM
+                key = (setting["angle"], setting["polarization"], model_wavelengths.tobytes())
+                if key not in color_cache:
+                    color_cache[key] = simulate(layers, params, mapping, model_wavelengths, **setting)
+                computed[model_label] = spectral_color(model_wavelengths, color_cache[key][channel])
+            except (ValueError, FloatingPointError, OverflowError) as exc:
+                st.warning(f"{model_label}颜色不可用：{exc}")
+            for label, c in computed.items():
+                st.markdown(f"{label}　{c.hex_color}")
+                st.markdown(
+                    f'<div aria-label="{label}色块" style="background:{c.hex_color};height:64px;'
+                    'border:1px solid #888;border-radius:4px"></div>', unsafe_allow_html=True,
+                )
+                st.caption(f"L* {c.lab[0]:.3f}　a* {c.lab[1]:.3f}　b* {c.lab[2]:.3f}"
+                           + ("　⚠ sRGB 色域外，色块已裁剪" if c.out_of_gamut else ""))
+                color_rows.append({"光谱": channel, "类型": label, "L*": c.lab[0], "a*": c.lab[1],
+                                   "b*": c.lab[2], "X": c.xyz[0], "Y": c.xyz[1], "Z": c.xyz[2],
+                                   "sRGB": c.hex_color, "超出sRGB色域": c.out_of_gamut})
+                color_fig.add_scatter(x=[c.lab[1]], y=[c.lab[2]], mode="markers",
+                                      name=f"{channel} {label}",
+                                      marker={"size": 12, "color": c.hex_color,
+                                              "symbol": "circle" if label == "测量" else "diamond",
+                                              "line": {"color": "#444", "width": 1}})
+            if saved and "测量" in computed and model_label in computed:
+                measured_color, fitted_color = computed["测量"], computed[model_label]
+                delta, de = compare_colors(measured_color, fitted_color)
+                color_differences.append({"光谱": channel, "ΔL*": delta[0], "Δa*": delta[1],
+                                          "Δb*": delta[2], "ΔE00": de})
+                color_fig.add_scatter(x=[measured_color.lab[1], fitted_color.lab[1]],
+                                      y=[measured_color.lab[2], fitted_color.lab[2]],
+                                      mode="lines", line={"color": "#888", "dash": "dot"},
+                                      showlegend=False, hoverinfo="skip")
+                st.caption(f"拟合 − 测量：ΔL* {delta[0]:+.3f}，Δa* {delta[1]:+.3f}，"
+                           f"Δb* {delta[2]:+.3f}；ΔE00 {de:.3f}")
+    if color_rows:
+        st.caption("a*：负值偏绿、正值偏红；b*：负值偏蓝、正值偏黄。圆点为测量、菱形为模型，连线表示拟合偏差。")
+        color_fig.add_hline(y=0, line_color="#999", line_width=1)
+        color_fig.add_vline(x=0, line_color="#999", line_width=1)
+        color_fig.update_layout(xaxis_title="a*（绿 ← 0 → 红）", yaxis_title="b*（蓝 ← 0 → 黄）",
+                                yaxis={"scaleanchor": "x", "scaleratio": 1})
+        st.plotly_chart(color_fig, use_container_width=True)
+        st.dataframe(pd.DataFrame(color_rows), use_container_width=True)
+        if color_differences:
+            st.dataframe(pd.DataFrame(color_differences), use_container_width=True)
+        result_rows = pd.DataFrame(color_rows).merge(pd.DataFrame(color_differences), on="光谱", how="left") if color_differences else pd.DataFrame(color_rows)
+        st.download_button("下载颜色与色差 CSV", result_rows.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="color_analysis.csv", mime="text/csv")
     st.subheader("影响因素对比")
     st.caption("固定其他参数，分别关闭所有粗糙层、关闭厚度分布或将角度设为 0°，比较所导入光谱的模型变化和测量 RMSE；这不是重新拟合或不确定度估计。")
     if st.button("计算影响因素对比"):
