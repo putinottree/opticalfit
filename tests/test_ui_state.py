@@ -6,6 +6,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from optifit.engine import Layer, defaults, make_parameters, simulate
+from optifit.transport import estimate_transport
 
 
 def test_fitted_values_survive_adding_and_removing_a_model():
@@ -140,3 +141,53 @@ def test_model_color_failure_preserves_measured_color(monkeypatch):
     assert any("模型不覆盖可见波段" in warning.value for warning in app.warning)
     color_table = next(frame.value for frame in app.dataframe if "sRGB" in frame.value.columns)
     assert list(color_table[color_table["光谱"] == "T"]["类型"]) == ["测量"]
+
+
+def test_transport_table_reports_each_film_and_unavailable_models():
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
+    next(widget for widget in app.number_input if widget.label == "薄膜层数").set_value(2).run()
+    films = {1: Layer("导电膜", ["Drude"], defaults(["Drude"], 100)),
+             2: Layer("介质膜", ["Tauc-Lorentz"], defaults(["Tauc-Lorentz"], 80))}
+    app.session_state["pending_layers"] = films
+    app.run()
+    assert not app.exception
+    table = next(frame.value for frame in app.dataframe if "薄膜主体总 σ₀ (S/m)" in frame.value.columns)
+    assert list(table["薄膜"]) == ["1: 导电膜", "2: 介质膜"]
+    assert float(table.iloc[0]["薄膜主体总 σ₀ (S/m)"]) > 0
+    assert table.iloc[1]["薄膜主体总 σ₀ (S/m)"] == "不可计算"
+    assert table.iloc[1]["薄膜主体总 R□ (Ω/□)"] == "不可计算"
+    assert any("模型初值" in caption.value for caption in app.caption)
+
+
+def test_transport_table_uses_fitted_thickness(monkeypatch):
+    class Upload:
+        def __init__(self, x, y):
+            self.content = "\n".join(f"{a},{b}" for a, b in zip(x, y)).encode()
+
+        def getvalue(self):
+            return self.content
+
+    substrate = Layer("基底", ["Cauchy"], defaults(["Cauchy"], 1.0, True))
+    substrate.parameters["Cauchy.n0"]["vary"] = False
+    film = Layer("薄膜 1", ["Drude"], defaults(["Drude"], 125))
+    film.parameters["Drude.A"]["vary"] = False
+    layers = [substrate, film]
+    params, mapping = make_parameters(layers)
+    x = np.linspace(400, 900, 80)
+    target = Upload(x, simulate(layers, params, mapping, x)["T"])
+    expected = estimate_transport(film, 1, params, mapping)
+    film.parameters["thickness"]["value"] = 100
+
+    file_uploader = st.file_uploader
+    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: target
+                        if kwargs.get("key") == "upload_T" else file_uploader(*args, **kwargs))
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60).run()
+    app.session_state["pending_layers"] = {0: substrate, 1: film}
+    app.run()
+    next(button for button in app.button if button.label == "开始联合拟合").click().run(timeout=60)
+    assert not app.exception
+    assert not app.error
+    table = next(frame.value for frame in app.dataframe if "薄膜主体总 σ₀ (S/m)" in frame.value.columns)
+    assert table.iloc[0]["厚度 d (nm)"] == pytest.approx(125, abs=1e-3)
+    assert float(table.iloc[0]["薄膜主体总 R□ (Ω/□)"]) == pytest.approx(expected.sheet_resistance, rel=1e-5)
+    assert any("当前拟合参数" in caption.value for caption in app.caption)

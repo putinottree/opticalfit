@@ -11,6 +11,7 @@ from optifit.colorimetry import VISIBLE_NM, compare_colors, spectral_color, visi
 from optifit.data import read_spectrum
 from optifit.engine import MODELS, Layer, apply_scan_result, carry_parameters, defaults, fit, make_parameters, optical_constants, oscillator_count, scan_thickness, simulate
 from optifit.material import load_material, load_table, material_json
+from optifit.transport import estimate_transport
 
 
 st.set_page_config(page_title="OptiFit Studio", layout="wide")
@@ -323,6 +324,39 @@ try:
     st.dataframe(parameters_table, use_container_width=True)
     st.download_button("下载参数 CSV", parameters_table.to_csv(index=False).encode("utf-8-sig"),
                        file_name="parameters.csv", mime="text/csv")
+
+    st.subheader("薄膜直流电导率与方阻")
+    st.caption(("当前拟合参数" if saved else "当前模型初值（尚无当前输入的成功拟合结果）")
+               + "；由自由载流子模型外推至零频，不是直接电学测量。方阻按薄膜主体厚度计算，不含粗糙层和其他层。")
+    st.caption("σ₀ = ε₀(e/ℏ) A/γ（A 单位 eV²，γ 单位 eV）；ρ_opt 单位 Ω·cm 时 σ₀ = 100/ρ_opt。"
+               "多个自由载流子项的电导率相加；R□ = 1/(σ₀ d)。")
+    transport_rows = []
+    for i, layer in enumerate(layers[1:], 1):
+        try:
+            estimate = estimate_transport(layer, i, params, mapping)
+            sigma = estimate.conductivity
+            resistance = estimate.sheet_resistance
+            format_value = lambda v: "不可计算" if v is None else "∞" if np.isinf(v) else f"{v:.6g}"
+            transport_rows.append({
+                "薄膜": f"{i}: {layer.name}", "厚度 d (nm)": params[mapping[(i, "thickness")]].value,
+                "Drude 分量 σ₀ (S/m)": format_value(sigma),
+                "Drude 分量 σ₀ (S/cm)": format_value(None if sigma is None else sigma / 100),
+                "仅 Drude 分量 R□ (Ω/□)": format_value(resistance),
+                "薄膜主体总 σ₀ (S/m)": format_value(sigma if estimate.total_available else None),
+                "薄膜主体总 R□ (Ω/□)": format_value(resistance if estimate.total_available else None),
+                "说明": estimate.detail,
+            })
+        except ValueError as exc:
+            st.error(f"{layer.name} 电学估算失败：{exc}")
+    if transport_rows:
+        transport_table = pd.DataFrame(transport_rows)
+        st.dataframe(transport_table, use_container_width=True)
+        st.download_button("下载薄膜电学估算 CSV", transport_table.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="film_transport.csv", mime="text/csv")
+    else:
+        st.caption("没有薄膜层；不对基底计算方阻。")
+    st.caption("σ₀ 为零时，模型对应的方阻为 ∞。光学数据若远离低频区，直流外推可能不可靠；建议结合四探针或霍尔测量。")
+
     output = pd.DataFrame({"wavelength_nm": wavelengths, **calculated})
     for channel, (x, y) in spectra.items():
         output[f"{channel}_measured"] = pd.Series(y, index=x).reindex(wavelengths).to_numpy()
