@@ -118,3 +118,27 @@ wavelength,T
 * Cauchy 的 n1/n2/k1/k2 使用 pyElli 的缩放约定；Sellmeier B 单位 µm²。Drude 以振子强度 A（eV²）和展宽 gamma（eV）表示，使用 pyElli 的零共振能 Lorentz 振子得到被动 Drude 形式 `-A/(E²+i gamma E)`；Drude-Lorentz 再加一个 Lorentz 振子。各模型的其余能量参数单位 eV，振子幅值采用 pyElli 约定。
 * 为避免 Tauc-Lorentz 的非法区域，编辑的是 `E_minus_Eg > 0`、`C_over_E < 2`，实际 E = Eg + E_minus_Eg、C = E × C_over_E；Cody 的 Et = Eg + Et_minus_Eg。Cody-Lorentz 受 pyElli 插值范围限制，波长须在 50–10000 nm；Sellmeier 的共振点、Tauc 的带隙处等奇点必须避开测量波长和拟合范围。参数允许范围在界面及源码中定义。
 * 非线性拟合依赖初值，可能存在局部极小值、参数相关性及多解；标准误差不等于系统误差。仅有光谱强度时 n、k 与厚度不一定可唯一辨识。应结合样品先验、不同光谱及独立测量验证，不能将拟合成功当作物理正确的证明。
+
+### 模型与 Kramers–Kronig（KK）关系
+
+以下分类针对 **OptiFit Studio 当前菜单**所调用的 pyElli 0.23.1 实现，以及本项目添加的 EDR；不是对 pyElli 全部 API 或任意拟合参数的认证。使用 `ε = ε₁ + iε₂` 约定。KK 是关于**全频率**的因果关系，通常需扣除实数高频背景 `ε∞`、以主值积分处理奇点；直流导电项和无阻尼极点还要正确处理零频奇点或极限。仅检查测量波段、ε₂ ≥ 0、拟合优度或某些点的数值一致，都不能证明全频 KK 成立。以下“严格”指理想公式在所述条件下的数学性质，不是实际材料、全部参数或浮点结果的保证。
+
+| 分类 | Studio 模型 | 条件与原因 |
+|---|---|---|
+| 严格：条件成立时 | `Lorentz energy`、`Lorentz wavelength` | pyElli 对应有限阻尼 Lorentz 响应；正共振位置、正展宽、非负强度及正确的频率变量下，理想响应是 KK 一致的。极点和数值精度仍需注意。 |
+| 严格：条件成立时 | `Drude`、`Drude-Lorentz` | Studio 的 `Drude` 是零共振能的物理 Lorentz 项，`Drude-Lorentz` 是该项与有限共振 Lorentz 项之和；阻尼为正，处理 DC 零频奇点并单独计入背景。这里的 `Drude` **不是**下面的 pyElli 原生 `DrudeEnergy`。 |
+| 严格：条件成立时 | `Gaussian` | pyElli 以正、负能量镜像高斯构造虚部，实部使用对应的 Dawson 函数解析表达式；宽度为正，整体包含镜像项与高频背景时成立。 |
+| 严格：条件成立时 | `Tauc-Lorentz` | pyElli 使用吸收虚部及其 KK 解析实部；需满足 `Eg > 0`、共振能 `E₀ > Eg`、`0 < C < 2E₀` 等模型条件。`E = Eg` 及极限附近的日志项/消减可能导致数值不稳定；当前参数上限不是所有数值点都安全的保证。 |
+| 理想化：条件成立时 | `Constant n`，以及单独的实常数 `eps_inf` / pyElli `EpsilonInf` | 频率无关的**实数** n 或 ε 可视为瞬时常数背景；扣除该背景后色散部分为零。它只是理想化背景或有限带宽近似，不能证明真实材料全频无吸收。 |
+| 工程近似 | `Cody-Lorentz` | pyElli 先由 ε₂ 数值计算 ε₁，但积分只使用 50–10000 nm 的 1000 点网格并插值；截断和离散误差、尤其边界附近，不能保证很小，更不是全频精确 KK。 |
+| 工程近似 | `Sellmeier`、`Poles` | 透明窗口或带外极点近似；标准 Sellmeier 在特定参数下可对应无阻尼 Lorentz 的理想极限，但实轴极点的吸收需以极限/广义函数处理。`Poles` 的 IR 项不能简单作为被动自由载流子响应；不能按普通有限函数宣称全频严格成立。 |
+| 工程近似 | `Cauchy`、`Cauchy custom`、`Cauchy Urbach` | 经验折射率/吸收表达式，通常仅用于指定光谱区间；实部与虚部未整体按全频 KK 强制联立。低损耗透明窗口中可近似使用，外推不保证。 |
+| 不能保证 | `Extended Drude (EDR)` | 图片中的频率依赖实阻尼直接代入 Drude 分母，未补偿相应色散，也未做 KK 修正；仅当两端阻尼相等并退化为普通 Drude 等特殊情形时可用相应理想模型判断。 |
+| 不能保证 | `Drude energy (pyElli)`、`Drude resistivity (pyElli)` | 此版本原生公式的 ε₁ 符号与本项目物理 Drude 不同，而 ε₂ 同号；对通常的被动 Drude 约定不能作为 KK 一致的实现。 |
+| 不能保证 | `Polynomial`、`Sellmeier custom` | 任意幂次及系数组合没有强制满足解析性、高频渐近条件和实/虚部关系；某些特殊参数可退化为更受约束的形式，但默认不能据此推断。 |
+| 不能保证 | `Tanguy` | 模型具有解析物理背景，但 pyElli 此实现允许的参数、分支及无阻尼背景极点未在此逐一验证；此处“不能保证”表示未认证，并非证明模型必然违反 KK。 |
+| 不能保证 | `Tabulated n,k` | 有限范围 n、k 分别插值，不自动执行 KK 检查或补齐带外响应；即便原数据因果一致，插值结果也未必严格满足。 |
+
+pyElli 中未列入 Studio 菜单的 `Formula` / `FormulaIndex`、表格变体及 `PseudoDielectricFunction` 的 KK 性质取决于用户公式、数据及物理假设，也不能由名称保证；`EpsilonInf` 仅指实数常数背景。不同槽位的介电贡献线性相加：只有各项与背景在相同约定下都满足所需条件，才可据线性性推断总和满足；混入未保证的模型后不能自动推断。光学模型、参数范围或 pyElli 版本变化时应重新核查，必要时结合更宽谱段、带外外推假设及独立 KK 积分验证。
+
+核查依据：本项目 `optifit/engine.py` 和 `optifit/dispersions/extended_drude.py`，以及随附 pyElli 源码 `src/elli/dispersions/` 中相应模型和 `src/elli/kkr/`。该分类是对上述实现的工程说明，不是 pyElli 上游对所有参数的保证。
