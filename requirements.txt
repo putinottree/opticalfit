@@ -2,4 +2,5 @@ pyElli==0.23.1
 lmfit>=1.3,<2
 streamlit>=1.37,<2
 plotly>=5.24,<7
+colour-science>=0.4.6,<0.5
 pytest>=8,<10
