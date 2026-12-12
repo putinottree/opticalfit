@@ -101,13 +101,18 @@ def test_archived_pyelli_exports_same_edr_source(tmp_path):
     source = root / "optifit" / "dispersions" / "extended_drude.py"
     with ZipFile(root / "pyElli-0.23.1.zip") as archive:
         assert archive.read("pyElli-0.23.1/src/elli/dispersions/extended_drude.py") == source.read_bytes()
+        for module in ("brendel_bormann", "fano", "critical_point", "gervais"):
+            assert archive.read(f"pyElli-0.23.1/src/elli/dispersions/{module}.py") == (
+                root / "optifit" / "dispersions" / f"{module}.py").read_bytes()
         archive.extractall(tmp_path)
     subprocess.run(
         [sys.executable, "-c",
          "import sys; sys.path.insert(0, sys.argv[1]); import elli; "
-         "from elli.dispersions import ExtendedDrude; "
+         "from elli.dispersions import ExtendedDrude, BrendelBormann, Fano, CriticalPoint, Gervais; "
          "assert elli.ExtendedDrude is ExtendedDrude; "
          "assert ExtendedDrude().get_dielectric([500])[0].imag > 0; "
+         "assert all(getattr(elli, cls.__name__) is cls for cls in "
+         "(BrendelBormann, Fano, CriticalPoint, Gervais)); "
          "assert elli.__file__.startswith(sys.argv[1])",
          str(tmp_path / "pyElli-0.23.1" / "src")],
         check=True, cwd=tmp_path,

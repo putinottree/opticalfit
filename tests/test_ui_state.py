@@ -206,3 +206,20 @@ def test_edr_menu_and_transport_display():
     assert "Γ(0)" in table.iloc[0]["说明"]
     assert "KK" in table.iloc[0]["说明"]
     assert any("gamma_low" in caption.value and "eV" in caption.value for caption in app.caption)
+
+
+@pytest.mark.parametrize("model", ["Brendel-Bormann", "Fano", "Critical Point", "Gervais"])
+def test_new_model_in_menu_and_transport(model):
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
+    app.selectbox(key="model_1_0").set_value(model).run()
+    assert not app.exception
+    assert not app.error
+    table = next(frame.value for frame in app.dataframe if "薄膜主体总 σ₀ (S/m)" in frame.value.columns)
+    assert table.iloc[0]["薄膜主体总 σ₀ (S/m)"] == "不可计算"
+    assert table.iloc[0]["薄膜主体总 R□ (Ω/□)"] == "不可计算"
+    app.number_input(key="model_count_1").set_value(2).run()
+    app.selectbox(key="model_1_1").set_value("Drude").run()
+    assert not app.exception
+    assert not app.error
+    table = next(frame.value for frame in app.dataframe if "薄膜主体总 σ₀ (S/m)" in frame.value.columns)
+    assert float(table.iloc[0]["薄膜主体总 σ₀ (S/m)"]) > 0

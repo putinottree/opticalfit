@@ -8,7 +8,11 @@ import lmfit
 import numpy as np
 from scipy.special import ndtr, ndtri
 
+from optifit.dispersions.brendel_bormann import BrendelBormann
+from optifit.dispersions.critical_point import CriticalPoint
 from optifit.dispersions.extended_drude import ExtendedDrude
+from optifit.dispersions.fano import Fano
+from optifit.dispersions.gervais import Gervais
 
 
 # value, lower bound, upper bound, vary by default
@@ -59,6 +63,16 @@ SPECS = {
                        "Eg": (2.0, 0.01, 20.0, False), "Eu": (0.5, 0.01, 20.0, False)},
     "Gaussian": {"A": (1.0, 0.0, 1000.0, True), "E": (3.0, 0.01, 30.0, False), "sigma": (1.0, 0.001, 30.0, False)},
     "Lorentz energy": {"A": (5.0, 0.0, 1000.0, True), "E": (3.0, 0.01, 30.0, False), "gamma": (0.5, 0.0001, 20.0, False)},
+    "Brendel-Bormann": {"A_eV2": (1.0, 0.0, 1000.0, True), "E0_eV": (3.0, 0.0001, 100.0, False),
+                        "gamma_eV": (0.3, 0.000001, 100.0, False), "sigma_eV": (0.3, 0.0, 100.0, False)},
+    "Fano": {"A_eV2": (1.0, 0.0, 1000.0, True), "E0_eV": (3.0, 0.0001, 100.0, False),
+             "gamma_eV": (0.3, 0.000001, 100.0, False), "q": (10.0, -100.0, 100.0, False)},
+    "Critical Point": {"A": (1.0, 0.0, 1000.0, True), "E0_eV": (3.0, 0.0001, 100.0, False),
+                       "gamma_eV": (0.3, 0.000001, 100.0, False), "bandwidth_eV": (5.0, 0.000001, 100.0, False),
+                       "phase_rad": (0.0, -np.pi, np.pi, False), "dimension": (3, 0, 3, False)},
+    "Gervais": {"TO_eV": (0.1, 0.000001, 100.0, True), "LO_minus_TO_eV": (0.02, 0.0, 100.0, False),
+                "gamma_TO_eV": (0.01, 0.000001, 100.0, False),
+                "gamma_LO_eV": (0.01, 0.000001, 100.0, False)},
     "Lorentz wavelength": {"A": (1.0, 0.0, 1000.0, True), "lambda_r": (300.0, 0.01, 100000.0, False), "gamma": (100.0, 0.001, 100000.0, False)},
     "Poles": {"A_ir": (0.1, 0.0, 1000.0, False), "A_uv": (1.0, 0.0, 1000.0, True), "E_uv": (6.0, 0.01, 100.0, False)},
     "Polynomial": {"e0": (1.0, -1000.0, 1000.0, False), "f": (0.0, -1000.0, 1000.0, True), "e": (1.0, -10.0, 10.0, False)},
@@ -181,6 +195,12 @@ def validate_layers(layers, material_only=False):
                 required = SPECS[instances[instance]][param]
                 if vals[1] < required[1] or vals[2] > required[2]:
                     raise ValueError(f"{layer.name} / {name}: 范围必须位于 [{required[1]}, {required[2]}]。")
+                if instances[instance] == "Critical Point" and param == "dimension":
+                    if vals[0] not in (0, 1, 2, 3) or p["vary"]:
+                        raise ValueError(f"{layer.name} / {name}: 维度须固定为 0、1、2 或 3，不能连续拟合。")
+                if instances[instance] == "Critical Point" and param == "bandwidth_eV":
+                    if layer.parameters[f"{instance}.dimension"]["value"] in (0, 1) and p["vary"]:
+                        raise ValueError(f"{layer.name} / {name}: 0D/1D 不使用带宽参数，不能勾选拟合。")
     if not material_only:
         varying = [layer for layer in layers[1:] if layer.parameters["thickness_sigma_nm"]["vary"]
                    or layer.parameters["thickness_sigma_nm"]["value"] > 0]
@@ -206,8 +226,8 @@ def _values(layer_index, layer, params, mapping):
 
 
 def _dispersion(models, values, table=None):
-    # All selected contributions are summed in epsilon, with exactly one background.
     contributions = []
+    factors = []
     for model, instance in model_instances(models):
         p = {key.split(".", 1)[1]: value for key, value in values.items() if key.startswith(instance + ".")}
         if model == "Cauchy":
@@ -235,6 +255,14 @@ def _dispersion(models, values, table=None):
             contributions.append((elli.CauchyUrbach(**p), 1.0))
         elif model == "Gaussian":
             contributions.append((elli.Gaussian().add(**p), 0.0))
+        elif model == "Brendel-Bormann":
+            contributions.append((BrendelBormann(**p), 0.0))
+        elif model == "Fano":
+            contributions.append((Fano(**p), 0.0))
+        elif model == "Critical Point":
+            contributions.append((CriticalPoint(**p), 0.0))
+        elif model == "Gervais":
+            factors.append(Gervais(**p))
         elif model == "Lorentz energy":
             contributions.append((elli.LorentzEnergy().add(**p), 1.0))
         elif model == "Lorentz wavelength":
@@ -261,6 +289,8 @@ def _dispersion(models, values, table=None):
 
         def dielectric_function(self, wavelength):
             epsilon = np.full(np.asarray(wavelength).shape, values["eps_inf"], dtype=complex)
+            for factor in factors:
+                epsilon *= 1 + factor.get_dielectric(wavelength)
             for dispersion, background in contributions:
                 epsilon += dispersion.get_dielectric(wavelength) - background
             return epsilon

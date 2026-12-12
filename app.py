@@ -87,6 +87,12 @@ for index in range(layer_count + 1):
         if "Extended Drude (EDR)" in models:
             st.caption("EDR 五个参数均为 eV：plasma_eV 为等离子体能量（不是其平方），gamma_low/high 为两端阻尼能量，"
                        "crossover 为过渡中心，width 为过渡宽度。图片公式直接代入变阻尼，不保证 KK 因果一致性。")
+        if "Critical Point" in models:
+            st.caption("Critical Point 的 dimension 为固定整数 0–3（分别对应 0D–3D），不能勾选拟合；phase_rad 为弧度，bandwidth_eV 用于 2D/3D。")
+        if "Gervais" in models:
+            st.caption("Gervais：LO=TO+LO_minus_TO；同层 Gervais 因子相乘并乘 ε∞，其他模型另加。独立 LO/TO 阻尼不保证总响应被动。")
+        if "Fano" in models:
+            st.caption("Fano 为因果复介电线型，q 无量纲；其单项可能有负吸收，需要合适的连续背景并检查总介电函数。")
         if count > limit:
             st.error(f"超过本层振子数量上限 {limit}；请减少槽位或改用单振子模型。")
         if not models:
@@ -321,7 +327,8 @@ try:
             rows.append({"层": layer.name, "参数": name, "值": params[key].value,
                          "单位": ("mm" if i == 0 else "nm") if name == "thickness"
                                  else "nm" if name in {"roughness_nm", "thickness_sigma_nm"}
-                                 else "eV" if name.endswith("_eV") else "",
+                                 else "eV" if name.endswith("_eV") else "eV²" if name.endswith("_eV2")
+                                 else "rad" if name.endswith("_rad") else "",
                          "拟合": spec["vary"], "标准误差": saved["stderr"][key] if saved else None})
     st.subheader("参数与厚度")
     parameters_table = pd.DataFrame(rows)

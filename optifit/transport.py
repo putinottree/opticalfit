@@ -74,6 +74,10 @@ def estimate_transport(layer, layer_index, params, mapping):
 
     if uncertain:
         warnings.append("、".join(uncertain) + " 的直流贡献不可可靠确定；仅显示 Drude 分量，不能视为总电导率或总方阻")
+    if any(model == "Fano" for model in layer.models):
+        warnings.append("Fano 连续背景须另建模型；直流外推仅包含已建模项")
+    if any(model == "Gervais" for model in layer.models):
+        warnings.append("Gervais 因子仅修饰 ε∞，自由载流子项单独相加；未模拟声子-载流子耦合")
     if value("roughness_nm") > 0:
         warnings.append("不包含粗糙层导电贡献")
     if value("thickness_sigma_nm") > 0:
