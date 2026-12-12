@@ -84,6 +84,9 @@ for index in range(layer_count + 1):
         count = oscillator_count(models)
         limit = 3 if substrate else 6
         st.caption(f"当前模型项计数：{count} / {limit}。每个槽位独立；复合模型 Drude-Lorentz、Poles、Tanguy 计 2。表格材料只可单独使用。")
+        if "Extended Drude (EDR)" in models:
+            st.caption("EDR 五个参数均为 eV：plasma_eV 为等离子体能量（不是其平方），gamma_low/high 为两端阻尼能量，"
+                       "crossover 为过渡中心，width 为过渡宽度。图片公式直接代入变阻尼，不保证 KK 因果一致性。")
         if count > limit:
             st.error(f"超过本层振子数量上限 {limit}；请减少槽位或改用单振子模型。")
         if not models:
@@ -317,7 +320,8 @@ try:
             key = mapping[(i, name)]
             rows.append({"层": layer.name, "参数": name, "值": params[key].value,
                          "单位": ("mm" if i == 0 else "nm") if name == "thickness"
-                                 else "nm" if name in {"roughness_nm", "thickness_sigma_nm"} else "",
+                                 else "nm" if name in {"roughness_nm", "thickness_sigma_nm"}
+                                 else "eV" if name.endswith("_eV") else "",
                          "拟合": spec["vary"], "标准误差": saved["stderr"][key] if saved else None})
     st.subheader("参数与厚度")
     parameters_table = pd.DataFrame(rows)
@@ -330,6 +334,7 @@ try:
                + "；由自由载流子模型外推至零频，不是直接电学测量。方阻按薄膜主体厚度计算，不含粗糙层和其他层。")
     st.caption("σ₀ = ε₀(e/ℏ) A/γ（A 单位 eV²，γ 单位 eV）；ρ_opt 单位 Ω·cm 时 σ₀ = 100/ρ_opt。"
                "多个自由载流子项的电导率相加；R□ = 1/(σ₀ d)。")
+    st.caption("EDR：σ₀ = ε₀(e/ℏ)·plasma_eV²/Γ(0)，能量参数单位 eV；Γ(0) 按完整过渡函数计算，不一定等于 gamma_low。")
     transport_rows = []
     for i, layer in enumerate(layers[1:], 1):
         try:

@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-按终端提示在浏览器打开本地地址。此应用不依赖在线服务或材料数据库。仓库中的 `pyElli-0.23.1.zip` 是上游源码归档，正常安装从 PyPI 获取同版本的 pyElli。测试：`python -m pytest -q`。
+按终端提示在浏览器打开本地地址。此应用不依赖在线服务或材料数据库。正常安装从 PyPI 获取 pyElli 0.23.1，Studio 使用项目自带的 EDR 扩展；仓库中的 `pyElli-0.23.1.zip` 是增加了 EDR 类的修改版 pyElli 源码归档，不是原样的上游归档。测试：`python -m pytest -q`。
 
 ## 使用
 
@@ -35,10 +35,56 @@ streamlit run app.py
 * 完成拟合且测量、拟合颜色都可用时，给出 CIEDE2000 色差 ΔE00，以及拟合减测量的 ΔL*、Δa*、Δb*。a*–b* 图中 a* 正方向为红、负方向为绿；b* 正方向为黄、负方向为蓝，连线显示各对偏差。可下载 Lab、XYZ、色块及色差 CSV。
 * 色块是基于 D65 的近似 sRGB，保留亮度，不对每条曲线单独归一化；超出 sRGB 色域时显示警告并仅对色块裁剪，不改变 Lab/ΔE00。屏幕色域、校准和观察条件影响实际呈现；透射色按 D65 光透射观察，并非在任意背景下的外观。
 
+## 扩展 Drude（EDR）模型
+
+在 Models 中选择 `Extended Drude (EDR)`，一个槽位计 1 项；同一层可重复选用，也可与其他振子组合。模型返回自由载流子介电贡献 χ，不包含背景项，Studio 与其他模型一样统一添加 `eps_inf`。
+
+图片中的波数形式按 `E = hcν̃/e` 转成能量形式（ν̃ 为 cm⁻¹ 时 `E[eV] = 1.239841984×10⁻⁴ ν̃[cm⁻¹]`，波长输入仍为 nm）：
+
+```text
+χ(E) = -Ep² / (E² + i E Γ(E))
+Γ(E) = γlow + (γhigh - γlow)/π × [atan((E - Ec)/W) + π/2]
+```
+
+| 参数 | 含义 | 单位 | 默认值 |
+|---|---|---|---|
+| `plasma_eV` | 等离子体能量 Ep，**不是 Ep²** | eV | 1.5 |
+| `gamma_low_eV` | 过渡函数的低端渐近阻尼 γlow | eV | 0.1 |
+| `gamma_high_eV` | 高端渐近阻尼 γhigh | eV | 0.4 |
+| `crossover_eV` | 过渡中心 Ec | eV | 1.0 |
+| `width_eV` | 过渡宽度参数 W，**不是半高全宽** | eV | 0.4 |
+
+Ep 和 Ec 可为零，两个阻尼及 W 必须大于零。两端阻尼相等时退化为普通 Drude，且对应 Studio `Drude.A = Ep²`、`Drude.gamma = γlow`。这里 `Ep = ℏωp/e`（eV）；若 n 以 m⁻³、有效质量 m* 以 kg 表示，`ωp² = n e²/(ε₀m*)`（rad²/s²）。仅凭 Ep 不能分别确定 n 和 m*。
+
+该实现**按图片原式**将实数频率依赖阻尼直接代入 Drude 分母，未添加与频率依赖阻尼相配的色散修正，也未额外做 KK 变换，因此不保证 Kramers–Kronig 因果一致；尤其在宽波段或外推时应独立验证。五个参数可能高度相关，建议结合红外/太赫兹数据和先验限制，不应仅凭可见光拟合断言直流电学性质。
+
+### 独立 pyElli 使用
+
+项目源码 `optifit/dispersions/extended_drude.py` 是独立的 pyElli `Dispersion` 子类，Studio 直接使用该文件，无需修改已安装的 pyElli。项目附带的 `pyElli-0.23.1.zip` 也已包含相同文件 `pyElli-0.23.1/src/elli/dispersions/extended_drude.py`，并在该目录的 `__init__.py` 中导出 `ExtendedDrude`。若要在独立 pyElli 环境中使用，解压该归档，在虚拟环境中安装解压出的源码：
+
+```bash
+unzip pyElli-0.23.1.zip
+python -m pip install ./pyElli-0.23.1
+```
+
+源码以外的已安装 pyElli 不会自动被修改；也可将上述单文件复制到自己现有 pyElli 源码的 `src/elli/dispersions/` 后重新安装。使用修改版归档时，支持 `elli.ExtendedDrude`、`from elli.dispersions import ExtendedDrude` 或以下显式导入：
+
+```python
+from elli.dispersions.extended_drude import ExtendedDrude
+
+edr = ExtendedDrude(plasma_eV=1.5, gamma_low_eV=0.1, gamma_high_eV=0.4,
+                    crossover_eV=1.0, width_eV=0.4)
+epsilon = (edr + 4.0).get_dielectric([400.0, 800.0])  # wavelengths in nm
+sigma_dc = edr.dc_conductivity()  # S/m
+```
+
+在 OptiFit 项目中也可直接用 `from optifit.dispersions.extended_drude import ExtendedDrude`，不需要复制文件。
+
 ## 薄膜直流电导率与方阻
 
-* 表格按每个薄膜分别显示，使用当前参数；拟合尚未成功或输入改变时会标为当前模型初值。支持 `Drude`、`Drude-Lorentz` 的 Drude 项，以及 `Drude energy (pyElli)`、`Drude resistivity (pyElli)`；多个项（包括重复模型）的自由载流子直流电导率相加。没有这些模型时显示“不可计算”，不把缺少自由载流子模型解释为零电导。基底不列入该表。
+* 表格按每个薄膜分别显示，使用当前参数；拟合尚未成功或输入改变时会标为当前模型初值。支持 `Drude`、`Drude-Lorentz` 的 Drude 项、`Extended Drude (EDR)`，以及 `Drude energy (pyElli)`、`Drude resistivity (pyElli)`；多个项（包括重复模型）的自由载流子直流电导率相加。没有这些模型时显示“不可计算”，不把缺少自由载流子模型解释为零电导。基底不列入该表。
 * 对 A 为 eV²、γ 为 eV 的 Drude 参数，`σ₀ = ε₀ (e/ℏ) A/γ`（S/m，e 为基本电荷），从 `σ₁(ω)=ε₀ωε₂(ω)` 的零频极限得到。`rho_opt` 的单位为 Ω·cm，故 `σ₀ = 100/rho_opt`（S/m）。S/cm 为 S/m 除以 100；只对均匀薄膜主体估算 `R□ = 1/(σ₀ d)`，其中 d 以 m 代入，结果为 Ω/□；若 Drude 强度全为零，则 σ₀=0、R□=∞。
+* EDR 的公式是 `σ₀ = ε₀(e/ℏ) Ep²/Γ(0)`（S/m），其中 `Γ(0) = γlow + (γhigh−γlow)/π × [atan(−Ec/W)+π/2]`，单位 eV。**Γ(0) 通常不等于 γlow**；界面显示实际零频阻尼。Ep=0 时该项电导率为 0。EDR 的结果继承上述 KK 和零频外推限制。
 * 其他模型不是自动具有可识别的直流输运参数。有限共振频率的 Lorentz、Gaussian 或带隙大于零的 Tauc–Lorentz 项在上述零频关系下不贡献有限直流电导；Cauchy、Sellmeier 等的经验响应也不能独立证明直流绝缘。`Cody-Lorentz` 的 pyElli 实部计算仅在 50–10000 nm 内定义，不能可靠外推至零频；`Tanguy` 或非零 IR 极点也不能在本模块中可靠确定全部直流贡献。与 Drude 同时使用时，表格只提供 Drude 分量及其单独等效方阻，总电导与总方阻显示“不可计算”，因为部分方阻的倒数并非总方阻。
 * pyElli 原生 `Drude energy` 和 `Drude resistivity` 的虚部具有上述零频极限，但其 ε₁ 符号不同于本软件物理 Drude，可能不满足同一被动 KK 响应；结果附警告，推荐使用 `Drude` / `Drude-Lorentz` 并独立验证。软件使用固定 ε₀，不更改光学拟合本身。
 * 方阻只采用主体 `thickness`，不包括 EMA 粗糙层、基底或其他薄膜。厚度分布非零时该值是按截断前位置参数 d 算出的标称均匀膜方阻，不能代表实际非均匀膜的有效方阻；横向连通性、晶界及各层接触可能改变四探针结果。这里没有拟合参数不确定度传播。光谱远离低频时 A 和 γ 常相关且零频外推不可靠，应结合太赫兹/红外、四探针或霍尔测试验证。

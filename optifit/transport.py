@@ -5,6 +5,7 @@ from math import inf, isfinite
 
 from scipy.constants import e, epsilon_0, hbar
 
+from optifit.dispersions.extended_drude import ExtendedDrude
 from optifit.engine import model_instances
 
 
@@ -36,6 +37,13 @@ def estimate_transport(layer, layer_index, params, mapping):
             if amplitude < 0 or gamma <= 0:
                 raise ValueError(f"{layer.name} / {instance}: A 必须非负，gamma 必须大于零。")
             contributions.append(epsilon_0 * e / hbar * amplitude / gamma)
+        elif model == "Extended Drude (EDR)":
+            dispersion = ExtendedDrude(**{
+                key: value(f"{instance}.{key}") for key in ExtendedDrude.single_params_template
+            })
+            contributions.append(dispersion.dc_conductivity())
+            warnings.append(f"{instance}: Γ(0)={dispersion.damping(0):.6g} eV；"
+                            "频率依赖阻尼的图片公式不保证 KK 因果一致性")
         elif model == "Drude-Lorentz":
             amplitude, gamma = value(f"{instance}.drude_A"), value(f"{instance}.drude_gamma")
             if amplitude < 0 or gamma <= 0:

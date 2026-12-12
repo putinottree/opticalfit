@@ -159,7 +159,8 @@ def test_transport_table_reports_each_film_and_unavailable_models():
     assert any("模型初值" in caption.value for caption in app.caption)
 
 
-def test_transport_table_uses_fitted_thickness(monkeypatch):
+@pytest.mark.parametrize("model", ["Drude", "Extended Drude (EDR)"])
+def test_transport_table_uses_fitted_thickness(monkeypatch, model):
     class Upload:
         def __init__(self, x, y):
             self.content = "\n".join(f"{a},{b}" for a, b in zip(x, y)).encode()
@@ -169,8 +170,9 @@ def test_transport_table_uses_fitted_thickness(monkeypatch):
 
     substrate = Layer("基底", ["Cauchy"], defaults(["Cauchy"], 1.0, True))
     substrate.parameters["Cauchy.n0"]["vary"] = False
-    film = Layer("薄膜 1", ["Drude"], defaults(["Drude"], 125))
-    film.parameters["Drude.A"]["vary"] = False
+    film = Layer("薄膜 1", [model], defaults([model], 125))
+    amplitude = "Drude.A" if model == "Drude" else "Extended Drude (EDR).plasma_eV"
+    film.parameters[amplitude]["vary"] = False
     layers = [substrate, film]
     params, mapping = make_parameters(layers)
     x = np.linspace(400, 900, 80)
@@ -191,3 +193,16 @@ def test_transport_table_uses_fitted_thickness(monkeypatch):
     assert table.iloc[0]["厚度 d (nm)"] == pytest.approx(125, abs=1e-3)
     assert float(table.iloc[0]["薄膜主体总 R□ (Ω/□)"]) == pytest.approx(expected.sheet_resistance, rel=1e-5)
     assert any("当前拟合参数" in caption.value for caption in app.caption)
+
+
+def test_edr_menu_and_transport_display():
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
+    app.selectbox(key="model_1_0").set_value("Extended Drude (EDR)").run()
+    assert not app.exception
+    assert not app.error
+    table = next(frame.value for frame in app.dataframe if "薄膜主体总 σ₀ (S/m)" in frame.value.columns)
+    assert float(table.iloc[0]["薄膜主体总 σ₀ (S/m)"]) > 0
+    assert float(table.iloc[0]["薄膜主体总 R□ (Ω/□)"]) > 0
+    assert "Γ(0)" in table.iloc[0]["说明"]
+    assert "KK" in table.iloc[0]["说明"]
+    assert any("gamma_low" in caption.value and "eV" in caption.value for caption in app.caption)

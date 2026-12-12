@@ -8,6 +8,8 @@ import lmfit
 import numpy as np
 from scipy.special import ndtr, ndtri
 
+from optifit.dispersions.extended_drude import ExtendedDrude
+
 
 # value, lower bound, upper bound, vary by default
 SPECS = {
@@ -21,6 +23,13 @@ SPECS = {
     },
     "Sellmeier": {"A": (1.0, 0.0, 20.0, True), "B": (0.01, 0.0, 10000.0, False)},
     "Drude": {"A": (1.0, 0.0, 1000.0, True), "gamma": (0.1, 0.0001, 20.0, False)},
+    "Extended Drude (EDR)": {
+        "plasma_eV": (1.5, 0.0, 100.0, True),
+        "gamma_low_eV": (0.1, 0.000001, 100.0, False),
+        "gamma_high_eV": (0.4, 0.000001, 100.0, False),
+        "crossover_eV": (1.0, 0.0, 100.0, False),
+        "width_eV": (0.4, 0.000001, 100.0, False),
+    },
     "Drude-Lorentz": {
         "drude_A": (1.0, 0.0, 1000.0, True),
         "drude_gamma": (0.1, 0.0001, 20.0, False),
@@ -207,6 +216,8 @@ def _dispersion(models, values, table=None):
             contributions.append((elli.Sellmeier().add(**p), 1.0))
         elif model == "Drude":
             contributions.append((elli.LorentzEnergy().add(A=p["A"], E=0, gamma=p["gamma"]), 1.0))
+        elif model == "Extended Drude (EDR)":
+            contributions.append((ExtendedDrude(**p), 0.0))
         elif model == "Drude-Lorentz":
             contributions.append((elli.LorentzEnergy().add(A=p["drude_A"], E=0, gamma=p["drude_gamma"])
                                   .add(A=p["lorentz_A"], E=p["lorentz_E"], gamma=p["lorentz_gamma"]), 1.0))
